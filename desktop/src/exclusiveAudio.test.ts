@@ -126,7 +126,7 @@ describe('exclusiveAudio device selection', () => {
       osName: 'Windows',
       backend: 'wasapi',
       backendLabel: 'WASAPI Exclusive',
-      decoderLabel: 'Windows Media Foundation (Native)',
+      decoderLabel: 'Symphonia (Rust, Native)',
       supported: true,
     });
 

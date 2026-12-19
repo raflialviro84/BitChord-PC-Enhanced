@@ -23,6 +23,7 @@ import {
 import { pickNextPrefetchEntry, PREFETCH_GRACE_MS } from '@/playback/queue/prefetch';
 import { summary } from '@/addons/format';
 import type { ResolvedAddonStream } from '@/addons/resolve';
+import { useUpgrades } from '@/addons/upgrade';
 import { desktop, exclusiveDevicesKey, getCachedDesktopSettings, isBitPerfectEligibleDevice, type ExclusiveAudioState } from '@/desktop';
 import { getExclusiveFallbackReason } from '@/playback/exclusiveTransport';
 import { toast } from '@/state/toast';
@@ -520,7 +521,7 @@ function ensureAutomix(): Promise<AutomixGraph | null> {
           applyVolumes();
           const entry = usePlayer.getState().queue.find((e) => e.track.videoId === videoId);
           try {
-            const track = await back.engine.load(videoId, { autoplay: false, meta: entry ? metaOf(entry.track) : null, inParty: inParty() });
+            const track = await back.engine.load(videoId, { autoplay: false, meta: entry ? metaOf(entry.track) : null, inParty: inParty(), allowExclusive: false });
             mixLoaded = { videoId, track };
             return true;
           } catch (error) {
@@ -1486,6 +1487,7 @@ function cancelNextPrefetch(stopBackDeck = true) {
 }
 
 function currentPrefetchTarget() {
+  if (getCachedDesktopSettings()?.bitPerfectAudio) return null;
   const state = usePlayer.getState();
   return pickNextPrefetchEntry({
     status: state.status,
@@ -1821,9 +1823,9 @@ function maybeCrossfade() {
           back.engine.promotePrefetched();
           return track;
         }
-        return back.engine.load(entry.track.videoId, { autoplay: true, meta: metaOf(entry.track), inParty: inParty() });
+        return back.engine.load(entry.track.videoId, { autoplay: true, meta: metaOf(entry.track), inParty: inParty(), allowExclusive: false });
       })
-    : back.engine.load(entry.track.videoId, { autoplay: true, meta: metaOf(entry.track), inParty: inParty() });
+    : back.engine.load(entry.track.videoId, { autoplay: true, meta: metaOf(entry.track), inParty: inParty(), allowExclusive: false });
 
   loadFadeTrack
     .then((track) => {
@@ -2017,7 +2019,15 @@ async function swapSourceUpgrade(
   meta: TrackMeta,
   stream: ResolvedAddonStream,
 ): Promise<SourceMergeResult> {
-  if (!decks || decks[active] !== fromDeck || fade || graph?.dj.mixing || mixLoaded) {
+  if (
+    !decks ||
+    decks[active] !== fromDeck ||
+    fade ||
+    graph?.dj.mixing ||
+    mixLoaded ||
+    fromDeck.engine.isExclusiveActive() ||
+    fromDeck.engine.isExclusiveTransitioning()
+  ) {
     return 'unavailable';
   }
   const front = fromDeck;
@@ -2228,6 +2238,16 @@ function bindExclusiveEvents() {
         }
         return;
       }
+      if (!st.active) {
+        if (st.error) {
+          const atSec = front.engine.currentTimeSec();
+          exclusiveMuteHold = false;
+          front.engine.clearExclusiveSession(false);
+          trackLog.w(`WASAPI Exclusive stopped unexpectedly (${st.error}); switching to shared audio`);
+          void rebindAudioOutputMode(atSec);
+        }
+        return;
+      }
       lastExclusiveEndedKey = null;
       const nextStatus: PlayerStatus = st.paused && !exclusiveMuteHold ? 'paused' : 'playing';
       if (!holding && !prefetching && !front.engine.isLoading() && usePlayer.getState().status !== nextStatus) {
@@ -2243,6 +2263,26 @@ function bindExclusiveEvents() {
 
   if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
     let deviceChangeTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastKnownTargetDeviceId: string | null | undefined;
+    const resolveCurrentTargetId = async (): Promise<string | null> => {
+      const settings = getCachedDesktopSettings();
+      if (!settings?.bitPerfectAudio || !desktop?.exclusiveAudio) return null;
+      const devices = await desktop.exclusiveAudio.listDevices().catch(() => []);
+      const reqId = settings.bitPerfectDeviceId?.trim() || null;
+      const eligible = devices.filter(isBitPerfectEligibleDevice);
+      const target = reqId
+        ? eligible.find((d) => d.id === reqId) ?? null
+        : eligible.find((d) => d.isDefault) ??
+          eligible.find((d) => /usb/i.test(d.enumerator)) ??
+          eligible[0] ??
+          null;
+      return target?.id ?? null;
+    };
+    // Seed initial DAC baseline so the first real unplug/plug is detected, while Windows WASAPI
+    // Exclusive mode/rate `devicechange` events on the same DAC are ignored.
+    void resolveCurrentTargetId().then((id) => {
+      if (lastKnownTargetDeviceId === undefined) lastKnownTargetDeviceId = id;
+    });
     navigator.mediaDevices.addEventListener('devicechange', () => {
       if (deviceChangeTimer) clearTimeout(deviceChangeTimer);
       deviceChangeTimer = setTimeout(() => {
@@ -2251,22 +2291,32 @@ function bindExclusiveEvents() {
           void queryClient.invalidateQueries({ queryKey: exclusiveDevicesKey });
           const settings = getCachedDesktopSettings();
           if (!settings?.bitPerfectAudio || !desktop?.exclusiveAudio) return;
+          const nextTargetId = await resolveCurrentTargetId();
+
+          // Windows fires `devicechange` whenever WASAPI Exclusive opens, closes, or switches
+          // sample rates on a USB DAC. Only rebind when the physical target device actually changed
+          // (plugged in, unplugged, or switched) — never reload during upgrades, fades, or normal playback.
+          if (lastKnownTargetDeviceId === undefined) {
+            lastKnownTargetDeviceId = nextTargetId;
+            return;
+          }
+          if (nextTargetId === lastKnownTargetDeviceId) return;
+          lastKnownTargetDeviceId = nextTargetId;
+
           const { status, nowPlaying } = usePlayer.getState();
           const front = decks?.[active];
-          if (!nowPlaying || status === 'idle' || front?.engine.isLoading()) return;
-          const devices = await desktop.exclusiveAudio.listDevices().catch(() => []);
+          if (
+            !nowPlaying ||
+            status === 'idle' ||
+            fade ||
+            front?.engine.isLoading() ||
+            useUpgrades.getState().upgrading.length > 0
+          ) {
+            return;
+          }
           const currentState = usePlayer.getState().exclusiveState;
-          const reqId = settings.bitPerfectDeviceId?.trim() || null;
-          const eligible = devices.filter(isBitPerfectEligibleDevice);
-          const target = reqId
-            ? eligible.find((d) => d.id === reqId) ?? null
-            : eligible.find((d) => d.isDefault) ??
-              eligible.find((d) => /usb/i.test(d.enumerator)) ??
-              eligible[0] ??
-              null;
-
           const activeId = currentState?.active ? currentState.deviceId : null;
-          if ((target?.id ?? null) !== activeId && (front?.engine.isExclusiveActive() || target !== null)) {
+          if (nextTargetId !== activeId && (front?.engine.isExclusiveActive() || nextTargetId !== null)) {
             await rebindAudioOutputMode();
           }
         })();
@@ -2293,7 +2343,7 @@ function bindElement(deck: Deck, n: number) {
   const element = deck.audio;
   const inFront = () => active === n;
   const set = (status: PlayerStatus) => {
-    if (!inFront() || holding || deck.engine.isExclusiveActive()) return;
+    if (!inFront() || holding || deck.engine.isExclusiveActive() || deck.engine.isExclusiveTransitioning()) return;
     if (prefetching && !prefetching.startPlay) return;
     if (usePlayer.getState().status === 'error' && status !== 'playing') return;
     usePlayer.setState({ status });
@@ -2308,7 +2358,7 @@ function bindElement(deck: Deck, n: number) {
   });
   element.addEventListener('waiting', () => set('buffering'));
   element.addEventListener('ended', () => {
-    if (!inFront() || holding || deck.engine.isExclusiveActive()) return;
+    if (!inFront() || holding || deck.engine.isExclusiveActive() || deck.engine.isExclusiveTransitioning()) return;
     handleFrontEnded();
   });
   element.addEventListener('timeupdate', () => {

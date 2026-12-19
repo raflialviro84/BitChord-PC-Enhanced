@@ -50,7 +50,6 @@ export default function PlaybackSettingsPage() {
   const deviceId = settings.data?.bitPerfectDeviceId ?? null;
   const exclusiveState = usePlayer((s) => s.exclusiveState);
   // Windows-only (WASAPI Exclusive): macOS and Linux never see this section.
-  // Hidden for now (BIT_PERFECT_HIDDEN in desktop.ts).
   const supportsPlatformAudio = !BIT_PERFECT_HIDDEN && config.desktop && caps?.backend === 'wasapi';
 
   const devices = useExclusiveDevices(Boolean(supportsPlatformAudio && exclusiveSupported.data));

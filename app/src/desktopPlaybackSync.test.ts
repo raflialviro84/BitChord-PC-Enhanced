@@ -51,6 +51,7 @@ const thumbarActionListeners = new Set<
 >();
 
 vi.mock('@/desktop', () => ({
+  getCachedDesktopSettings: () => null,
   desktop: {
     platform: 'win32',
     settings: { get: async () => ({ closeToTray: true }), set: async () => ({ closeToTray: true }) },

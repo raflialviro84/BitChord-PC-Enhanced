@@ -102,13 +102,11 @@ jobs:
       - name: Typecheck
         run: pnpm --filter @bitchord/desktop typecheck
 
-      # The Bit-Perfect engine (desktop/native/wasapi_exclusive.cpp) links
-      # against node.lib from node-gyp's header cache, which a fresh runner
-      # doesn't have; without it scripts/build-native.mjs skips the module and
-      # the app ships with Bit-Perfect unavailable.
-      - name: Node headers for the native audio engine
+      # The Bit-Perfect engine (desktop/native/bitperfect) is a Rust N-API
+      # addon using Symphonia + WASAPI Exclusive. Ensure stable Rust is active.
+      - name: Setup Rust toolchain for the native audio engine
         if: matrix.name == 'Windows'
-        run: npx --yes node-gyp install
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build the site and the app
         run: pnpm --filter @bitchord/desktop build:app

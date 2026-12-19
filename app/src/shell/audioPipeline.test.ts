@@ -221,7 +221,7 @@ describe('buildAudioPipeline', () => {
     const dsp = model.stages.find((s) => s.id === 'dsp')!;
     const output = model.stages.find((s) => s.id === 'output')!;
 
-    expect(decoder.rows.find((r) => r.label === 'Decoder')?.value).toBe('Windows Media Foundation (Native)');
+    expect(decoder.rows.find((r) => r.label === 'Decoder')?.value).toBe('Symphonia (Rust, Native)');
     expect(resampler.rows.find((r) => r.label === 'Quality')).toEqual({
       label: 'Quality',
       value: 'Bit-Exact Pass-through',

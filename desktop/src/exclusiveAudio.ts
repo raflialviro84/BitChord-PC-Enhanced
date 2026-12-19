@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 /** Bit-Perfect is Windows-only (WASAPI Exclusive); macOS and Linux keep the shared Chromium output. */
 export type ExclusiveBackend = 'wasapi' | 'none';
@@ -165,7 +166,7 @@ export function detectExclusiveCapabilities(
         osName: 'Windows',
         backend: 'wasapi',
         backendLabel: 'WASAPI Exclusive',
-        decoderLabel: 'Windows Media Foundation (Native)',
+        decoderLabel: 'Symphonia (Rust, Native)',
         supported: nativeAvailable,
         ...(nativeAvailable ? {} : { reason: 'Native WASAPI Exclusive module (wasapi_exclusive.node) is not built' }),
       };
@@ -306,7 +307,9 @@ async function openLoopbackHttpProxy(remoteUrl: string): Promise<string> {
   const userAgent = `BitChord/v${app.getVersion()} (desktop; ${process.platform})`;
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const abort = new AbortController();
-    res.on('close', () => abort.abort());
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
     try {
       const headers: Record<string, string> = { 'User-Agent': userAgent };
       if (typeof req.headers.range === 'string') headers.Range = req.headers.range;
@@ -325,13 +328,27 @@ async function openLoopbackHttpProxy(remoteUrl: string): Promise<string> {
       }
       res.writeHead(upstream.status, outHeaders);
       if (method === 'HEAD' || !upstream.body) {
+        void upstream.body?.cancel().catch(() => {});
         res.end();
         return;
       }
-      Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
+      const bodyStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      await pipeline(bodyStream, res);
     } catch {
-      if (!res.headersSent) res.writeHead(502);
-      res.end();
+      if (!res.headersSent) {
+        try {
+          res.writeHead(502);
+        } catch {
+          // Ignore writeHead errors on already-closed sockets.
+        }
+      }
+      if (!res.writableEnded) {
+        try {
+          res.end();
+        } catch {
+          // Ignore end errors on already-closed sockets.
+        }
+      }
     }
   });
 
