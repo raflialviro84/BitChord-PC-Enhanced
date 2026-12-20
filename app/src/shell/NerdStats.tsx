@@ -23,17 +23,37 @@ export function NerdStats() {
   if (!show || !nowPlaying) return null;
   const stream = describeStream(nowPlaying);
   const caps = getCachedExclusiveCapabilities();
-  const exclusiveLine = exclusive?.active
-    ? [
-        'Bit-Perfect WASAPI',
-        exclusive.outputBitDepth ? `${exclusive.outputBitDepth}-bit` : null,
-        exclusive.outputSampleRateHz ? `${+(exclusive.outputSampleRateHz / 1000).toFixed(1)} kHz` : null,
-        exclusive.latencyMs ? `${exclusive.latencyMs.toFixed(1)} ms` : null,
-        exclusive.deviceName || null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : null;
+  const exclusiveLine = exclusive?.waitingForDevice
+    ? `Bit-Perfect WASAPI · waiting for ${exclusive.deviceName || 'DAC'} to reconnect…`
+    : exclusive?.active
+      ? [
+          exclusive.isDsd
+            ? exclusive.isDop
+              ? 'Bit-Perfect WASAPI · DSD DoP'
+              : 'Bit-Perfect WASAPI · DSD PCM'
+            : 'Bit-Perfect WASAPI',
+          exclusive.outputBitDepth ? `${exclusive.outputBitDepth}-bit` : null,
+          exclusive.outputSampleRateHz ? `${+(exclusive.outputSampleRateHz / 1000).toFixed(1)} kHz` : null,
+          exclusive.latencyMs ? `${exclusive.latencyMs.toFixed(1)} ms` : null,
+          exclusive.deviceName || null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : null;
+  // Second, dimmer line: real hw/driver counters rather than guessed values.
+  const exclusiveDiag =
+    exclusive?.active
+      ? [
+          exclusive.volumeSupported
+            ? `HW volume ${Math.round(exclusive.volumePercent ?? 100)}%`
+            : 'HW volume unsupported',
+          `underruns ${exclusive.underruns ?? 0}`,
+          `gapless ${exclusive.gaplessTransitions ?? 0}`,
+          exclusive.bufferFrames ? `buffer ${exclusive.bufferFrames} fr` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : null;
   return (
     // The phone's shadow: free on the dark mesh, and what keeps it legible over a bright music video.
     <div className="mt-1 flex min-w-0 flex-col gap-px type-[500_11px/14px] tabular-nums [text-shadow:0_1px_4px_rgb(0_0_0/0.55)]">
@@ -43,6 +63,7 @@ export function NerdStats() {
         {upgrading && (bitPerfectPref ? ' · Upgrading To Bit-Perfect…' : ' · Upgrading quality…')}
       </span>
       {exclusiveLine && <span className="truncate text-emerald-300/85">{exclusiveLine}</span>}
+      {exclusiveDiag && <span className="truncate text-tertiary">{exclusiveDiag}</span>}
       {automix && <AutomixLine videoId={nowPlaying.videoId} />}
     </div>
   );

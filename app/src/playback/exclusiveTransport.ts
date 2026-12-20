@@ -1,6 +1,6 @@
 import { isLossless } from '@/addons/format';
 import type { ResolvedAddonStream } from '@/addons/resolve';
-import { desktop, loadDesktopSettings, type ExclusiveAudioState, type ExclusiveStartResult } from '@/desktop';
+import { desktop, loadDesktopSettings, type ExclusiveAudioState, type ExclusiveDeviceFormat, type ExclusiveStartResult } from '@/desktop';
 import { fetchManifestAudio } from '@/playback/manifestFile';
 
 let lastFallbackReason: string | null = null;
@@ -37,16 +37,46 @@ export async function releaseExclusiveSession(): Promise<void> {
   await desktop?.exclusiveAudio?.stop().catch(() => {});
 }
 
+/** Queues the next local file for gapless playback inside the active WASAPI stream. */
+export function queueExclusiveNext(path: string, startSec = 0): void {
+  void desktop?.exclusiveAudio?.setNext?.(path, startSec).catch(() => {});
+}
+
+/** Clears any queued gapless next track. */
+export function clearExclusiveNext(): void {
+  void desktop?.exclusiveAudio?.setNext?.('', 0).catch(() => {});
+}
+
+/** Drives the DAC's hardware volume without touching the bit-perfect PCM stream. */
+export function setExclusiveHardwareVolume(percent: number): void {
+  void desktop?.exclusiveAudio?.setVolume?.(percent).catch(() => {});
+}
+
+/** Formats the selected endpoint accepts in WASAPI Exclusive mode (for the diagnostics panel). */
+export async function probeExclusiveDeviceFormats(deviceId: string): Promise<ExclusiveDeviceFormat[]> {
+  const bridge = desktop?.exclusiveAudio;
+  if (!bridge?.probeDeviceFormats) return [];
+  return bridge.probeDeviceFormats(deviceId).catch(() => []);
+}
+
+/** DSD output preference: native DoP (DAC DSD mode) unless the user picked PCM decode. */
+async function dsdDopRequested(): Promise<boolean> {
+  const settings = await loadDesktopSettings();
+  return settings?.bitPerfectDsdDop !== false;
+}
+
 export async function startExclusiveForLocal(
   filePath: string,
   startSec: number,
   autoplay: boolean,
 ): Promise<ExclusiveStartResult | null> {
   if (!desktop?.exclusiveAudio) return null;
+  const dsdDop = await dsdDopRequested();
   const result = await desktop.exclusiveAudio.start({
     path: filePath,
     startSec,
     paused: !autoplay,
+    dsdDop,
   });
   lastFallbackReason = result && !result.ok ? result.fallbackReason || result.error || null : null;
   return result;
@@ -82,10 +112,12 @@ export async function openExclusivePreparedPayload(
   isStillCurrent: () => boolean,
 ): Promise<ExclusiveStartResult | null> {
   if (!desktop?.exclusiveAudio || !isStillCurrent()) return null;
+  const dsdDop = await dsdDopRequested();
   const result = await desktop.exclusiveAudio.start({
     ...payload,
     startSec,
     paused: !autoplay,
+    dsdDop,
   });
   if (!isStillCurrent()) {
     if (result?.ok) await desktop.exclusiveAudio.stop().catch(() => {});

@@ -6,14 +6,16 @@ import { Toggle } from './IntegrationSettings';
 import { settingsUi } from './settingsStyles';
 
 const QUALITIES: { value: DownloadQuality; label: string }[] = [
-  { value: 'auto', label: 'Auto' },
+  { value: 'auto', label: 'Auto (best available)' },
+  { value: 'hires', label: 'Hi-Res Lossless (24-bit)' },
   { value: 'lossless', label: 'Lossless (addons)' },
   { value: 'high', label: 'High (YouTube)' },
   { value: 'standard', label: 'Standard (~128 kbps)' },
 ];
 
 const QUALITY_DETAILS: Record<DownloadQuality, string> = {
-  auto: 'Uses a download-capable addon when available, or falls back to YouTube M4A.',
+  auto: 'Uses a download-capable addon’s best copy, requesting Hi-Res 24-bit Lossless when offered, or falls back to YouTube M4A.',
+  hires: 'Requests the addon’s Hi-Res 24-bit Lossless stream (FLAC/ALAC/WAV) and keeps it lossless, falling back to YouTube M4A if unavailable.',
   lossless: 'Requests lossless FLAC/ALAC from addons first, falling back to YouTube M4A.',
   high: 'Saves YouTube’s highest-bitrate M4A audio without asking addons.',
   standard: 'Saves smaller ~128 kbps YouTube M4A files without asking addons.',

@@ -47,12 +47,15 @@ export {
  * goes to its downloads.
  *
  * Quality:
- *  - Auto: an addon's copy when a download-allowed addon answers, else YouTube's best M4A.
+ *  - Auto: an addon's copy when a download-allowed addon answers (preferring its
+ *    Hi-Res 24-bit lossless option), else YouTube's best M4A.
+ *  - Hi-Res: strictly lossless with the addon's Hi-Res 24-bit option requested
+ *    (FLAC/ALAC/WAV), else YouTube's best M4A.
  *  - Lossless: strictly a lossless addon copy (FLAC/ALAC/WAV), else YouTube's best M4A.
  *  - High: YouTube's highest-bitrate M4A audio (skips addons).
  *  - Standard: YouTube ~128 kbps M4A audio to save storage (skips addons).
  */
-export type DownloadQuality = 'auto' | 'high' | 'lossless' | 'standard';
+export type DownloadQuality = 'auto' | 'hires' | 'high' | 'lossless' | 'standard';
 
 export interface DownloadSettings {
   quality: DownloadQuality;
@@ -66,7 +69,10 @@ function loadSettings(): DownloadSettings {
   try {
     const saved = JSON.parse(localStorage.getItem(PREFS_KEY) ?? '{}') as Partial<DownloadSettings>;
     const quality =
-      saved.quality === 'high' || saved.quality === 'lossless' || saved.quality === 'standard'
+      saved.quality === 'hires' ||
+      saved.quality === 'high' ||
+      saved.quality === 'lossless' ||
+      saved.quality === 'standard'
         ? saved.quality
         : 'auto';
     return {
@@ -359,7 +365,15 @@ async function addonCopy(
   quality: DownloadQuality,
   signal: AbortSignal,
 ): Promise<ResolvedAddonStream | null> {
-  if (isAddonKey(track.videoId)) return streamForKey(track.videoId, { fresh: true, forDownload: true });
+  const requiresLossless = quality === 'hires' || quality === 'lossless';
+  const qualityOverride = quality === 'lossless' ? 'lossless' : requiresLossless || quality === 'auto' ? 'hires' : null;
+  if (isAddonKey(track.videoId)) {
+    return streamForKey(track.videoId, {
+      fresh: true,
+      forDownload: true,
+      ...(qualityOverride ? { qualityOverride } : {}),
+    });
+  }
   if (quality === 'high' || quality === 'standard') return null;
   const stream = await addonStreamFor(
     {
@@ -369,12 +383,12 @@ async function addonCopy(
       durationSec: track.durationSec,
     },
     signal,
-    { forDownload: true, requireLossless: quality === 'lossless' },
+    { forDownload: true, requireLossless: requiresLossless, qualityOverride },
   );
   if (!stream) return null;
   // A segmented (DASH/HLS) copy is only assembled into a file for these codecs: anything else is left to YouTube's copy.
   if (stream.transport && !DOWNLOADABLE_SEGMENTED_CODECS.has(stream.format.codec ?? '')) return null;
-  return quality === 'lossless' && isLossless(stream.format) !== true ? null : stream;
+  return requiresLossless && isLossless(stream.format) !== true ? null : stream;
 }
 
 function baseNameOfPath(path: string, fallback: string): string {
@@ -670,7 +684,9 @@ export async function downloadTrack(track: Track, options?: DownloadTrackOptions
     }
     if (!file) {
       if (isAddonKey(id)) throw new Error('this addon couldn’t download this track');
-      if (quality === 'lossless') trackLog.i('download: no lossless copy; saving YouTube M4A', id);
+      if (quality === 'lossless' || quality === 'hires') {
+        trackLog.i('download: no lossless copy; saving YouTube M4A', id);
+      }
       const audio = await fetchTrackAudio(id, abort.signal, {
         maxBytes: Number.POSITIVE_INFINITY,
         premium: premiumRouteActive(),

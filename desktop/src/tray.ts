@@ -26,6 +26,8 @@ export interface DesktopSettings {
   bitPerfectAudio: boolean;
   bitPerfectDeviceId: string | null;
   bitPerfectAutoExternalOnly: boolean;
+  /** Send DSF/DFF as native DoP (DAC DSD mode); false decodes DSD to PCM. */
+  bitPerfectDsdDop: boolean;
 }
 
 export type TrayRepeatMode = 'off' | 'all' | 'one';
@@ -82,6 +84,7 @@ const DEFAULTS: DesktopSettings = {
   bitPerfectAudio: false,
   bitPerfectDeviceId: null,
   bitPerfectAutoExternalOnly: true,
+  bitPerfectDsdDop: true,
 };
 const TRAY_POPUP_WIDTH = 268;
 const TRAY_POPUP_DEFAULT_HEIGHT = 290;
@@ -571,6 +574,9 @@ export async function setUpTray(
       ...(typeof change.bitPerfectAudio === 'boolean' && { bitPerfectAudio: change.bitPerfectAudio }),
       ...(typeof change.bitPerfectAutoExternalOnly === 'boolean' && {
         bitPerfectAutoExternalOnly: change.bitPerfectAutoExternalOnly,
+      }),
+      ...(typeof change.bitPerfectDsdDop === 'boolean' && {
+        bitPerfectDsdDop: change.bitPerfectDsdDop,
       }),
       ...('bitPerfectDeviceId' in change && {
         bitPerfectDeviceId:

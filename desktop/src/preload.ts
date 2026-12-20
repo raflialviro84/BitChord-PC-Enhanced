@@ -185,10 +185,14 @@ contextBridge.exposeInMainWorld('bitchordDesktop', {
     capabilities: () => ipcRenderer.invoke('bitchord-exclusive:capabilities'),
     listDevices: () => ipcRenderer.invoke('bitchord-exclusive:devices'),
     state: () => ipcRenderer.invoke('bitchord-exclusive:state'),
+    probeFile: (path: string) => ipcRenderer.invoke('bitchord-exclusive:probe-file', path),
     start: (options: unknown) => ipcRenderer.invoke('bitchord-exclusive:start', options),
     pause: () => ipcRenderer.invoke('bitchord-exclusive:pause'),
     resume: () => ipcRenderer.invoke('bitchord-exclusive:resume'),
     seek: (sec: number) => ipcRenderer.invoke('bitchord-exclusive:seek', sec),
+    setNext: (path: string, startSec?: number) => ipcRenderer.invoke('bitchord-exclusive:set-next', path, startSec ?? 0),
+    setVolume: (percent: number) => ipcRenderer.invoke('bitchord-exclusive:volume', percent),
+    probeDeviceFormats: (deviceId: string) => ipcRenderer.invoke('bitchord-exclusive:probe-device-formats', deviceId),
     stop: () => ipcRenderer.invoke('bitchord-exclusive:stop'),
     onStateChange: (callback: (state: unknown) => void) => {
       const handler = (_event: unknown, state: unknown) => callback(state);

@@ -51,6 +51,33 @@ export interface ExclusiveState {
   bufferFrames: number;
   latencyMs: number;
   error: string;
+  volumePercent?: number;
+  volumeSupported?: boolean;
+  underruns?: number;
+  gaplessTransitions?: number;
+  trackSeq?: number;
+  currentPath?: string;
+  isDsd?: boolean;
+  /** True when DSD is sent to the DAC as native DoP; false when decoded to PCM. */
+  isDop?: boolean;
+  /** Set while the endpoint is gone and the engine is waiting for the same DAC to return. */
+  waitingForDevice?: boolean;
+}
+
+export interface ExclusiveAudioProbe {
+  ok: boolean;
+  error: string;
+  sampleRateHz: number;
+  bitDepth: number;
+  channels: number;
+  durationSec: number;
+  isDsd?: boolean;
+}
+
+export interface ExclusiveDeviceFormat {
+  sampleRateHz: number;
+  bitDepth: number;
+  channels: number;
 }
 
 export interface ExclusiveStartOptions {
@@ -61,6 +88,8 @@ export interface ExclusiveStartOptions {
   autoExternalOnly?: boolean;
   startSec?: number;
   paused?: boolean;
+  /** Send DSF/DFF as native DoP (default true); false decodes DSD to PCM. */
+  dsdDop?: boolean;
 }
 
 export interface ExclusiveStartResult {
@@ -68,6 +97,15 @@ export interface ExclusiveStartResult {
   error: string;
   fallbackReason?: string;
   state: ExclusiveState;
+}
+
+export interface ExclusiveAudioProbe {
+  ok: boolean;
+  error: string;
+  sampleRateHz: number;
+  bitDepth: number;
+  channels: number;
+  durationSec: number;
 }
 
 interface NativeWasapiModule {
@@ -78,6 +116,7 @@ interface NativeWasapiModule {
     deviceId?: string;
     startSec?: number;
     paused?: boolean;
+    dsdDop?: boolean;
   }): { ok: boolean; error: string; state: ExclusiveState };
   startAsync(options: {
     path?: string;
@@ -85,6 +124,7 @@ interface NativeWasapiModule {
     deviceId?: string;
     startSec?: number;
     paused?: boolean;
+    dsdDop?: boolean;
   }): Promise<{ ok: boolean; error: string; state: ExclusiveState }>;
   pause(): void;
   resume(): void;
@@ -92,6 +132,18 @@ interface NativeWasapiModule {
   stop(): void;
   stopAsync(): Promise<void>;
   getState(): ExclusiveState;
+  setNext?(path: string, startSec?: number): void;
+  setVolume?(percent: number): void;
+  probeDeviceFormats?(deviceId: string): ExclusiveDeviceFormat[];
+  probeFile?(path: string): {
+    ok: boolean;
+    error: string;
+    sampleRateHz: number;
+    bitDepth: number;
+    channels: number;
+    durationSec: number;
+    isDsd?: boolean;
+  };
 }
 
 export const EMPTY_EXCLUSIVE_STATE: ExclusiveState = {
@@ -113,6 +165,15 @@ export const EMPTY_EXCLUSIVE_STATE: ExclusiveState = {
   bufferFrames: 0,
   latencyMs: 0,
   error: '',
+  volumePercent: 100,
+  volumeSupported: false,
+  underruns: 0,
+  gaplessTransitions: 0,
+  trackSeq: 0,
+  currentPath: '',
+  isDsd: false,
+  isDop: false,
+  waitingForDevice: false,
 };
 
 let nativeCache: NativeWasapiModule | null | undefined;
@@ -121,6 +182,32 @@ let pollTimer: NodeJS.Timeout | null = null;
 let stateListener: ((state: ExclusiveState) => void) | null = null;
 let activeStreamProxy: Server | null = null;
 let opSeq = 0;
+
+/** How long a disconnected DAC may be replugged before Bit-Perfect falls back to system audio. */
+const RESUME_GRACE_MS = 10_000;
+const RESUME_POLL_MS = 400;
+
+interface ResumeContext {
+  options: ExclusiveStartOptions;
+  lastState: ExclusiveState;
+  deviceId: string;
+  atSec: number;
+  paused: boolean;
+  deadlineMs: number;
+  timer: NodeJS.Timeout | null;
+  cancelled: boolean;
+  seq: number;
+}
+
+let resumeCtx: ResumeContext | null = null;
+
+function cancelAutoResume(): void {
+  const ctx = resumeCtx;
+  if (!ctx) return;
+  ctx.cancelled = true;
+  if (ctx.timer) clearTimeout(ctx.timer);
+  resumeCtx = null;
+}
 
 function nativeFilenameForPlatform(platform: NodeJS.Platform): string | null {
   return platform === 'win32' ? 'wasapi_exclusive.node' : null;
@@ -368,14 +455,19 @@ async function openLoopbackHttpProxy(remoteUrl: string): Promise<string> {
   return `http://127.0.0.1:${addr.port}/audio`;
 }
 
-function startPolling(mod: NativeWasapiModule): void {
+function startPolling(mod: NativeWasapiModule, options: ExclusiveStartOptions): void {
   stopPolling();
   pollTimer = setInterval(() => {
     try {
       const state = mod.getState();
+      if (state.deviceLost) {
+        stopPolling();
+        beginAutoResume(mod, state, options);
+        return;
+      }
       stateListener?.(state);
-      if (!state.active || state.ended || state.deviceLost) {
-        if (state.ended || state.deviceLost) {
+      if (!state.active || state.ended) {
+        if (state.ended) {
           mod.stop();
           closeStreamProxy();
         }
@@ -387,12 +479,118 @@ function startPolling(mod: NativeWasapiModule): void {
   }, 50);
 }
 
+/**
+ * DAC unplugged mid-track: hold the session in a "waiting" state for a short grace period and
+ * reopen the same device at the last audible position when it comes back (hot-plug auto-resume).
+ * Only after the grace expires does playback fall back to shared system output.
+ */
+function beginAutoResume(mod: NativeWasapiModule, state: ExclusiveState, options: ExclusiveStartOptions): void {
+  cancelAutoResume();
+  const ctx: ResumeContext = {
+    options,
+    lastState: state,
+    deviceId: state.deviceId,
+    atSec: Number.isFinite(state.currentTimeSec) ? Math.max(0, state.currentTimeSec) : 0,
+    paused: Boolean(state.paused),
+    deadlineMs: Date.now() + RESUME_GRACE_MS,
+    timer: null,
+    cancelled: false,
+    seq: opSeq,
+  };
+  resumeCtx = ctx;
+  stateListener?.({
+    ...state,
+    active: true,
+    paused: true,
+    deviceLost: false,
+    clockFlowing: false,
+    waitingForDevice: true,
+    error: '',
+  });
+  void resumeTick(mod, ctx);
+}
+
+async function resumeTick(mod: NativeWasapiModule, ctx: ResumeContext): Promise<void> {
+  if (ctx.cancelled || resumeCtx !== ctx || ctx.seq !== opSeq) return;
+  if (Date.now() > ctx.deadlineMs) {
+    finishAutoResume(mod, ctx);
+    return;
+  }
+  const devices = listExclusiveDevices();
+  const back = devices.find((d) => d.id === ctx.deviceId);
+  if (!back) {
+    ctx.timer = setTimeout(() => void resumeTick(mod, ctx), RESUME_POLL_MS);
+    return;
+  }
+  const resumed = await attemptResume(mod, ctx);
+  if (ctx.cancelled || resumeCtx !== ctx) {
+    if (resumed) {
+      try {
+        mod.stop();
+      } catch {
+        // The session was cancelled while reopening the DAC.
+      }
+      closeStreamProxy();
+    }
+    return;
+  }
+  if (resumed) {
+    resumeCtx = null;
+    stateListener?.(resumed);
+    startPolling(mod, ctx.options);
+  } else {
+    ctx.timer = setTimeout(() => void resumeTick(mod, ctx), RESUME_POLL_MS);
+  }
+}
+
+async function attemptResume(mod: NativeWasapiModule, ctx: ResumeContext): Promise<ExclusiveState | null> {
+  const o = ctx.options;
+  try {
+    let sourcePath = typeof o.path === 'string' ? o.path : undefined;
+    if (!sourcePath && !o.bytes && typeof o.url === 'string' && /^https?:\/\//i.test(o.url)) {
+      sourcePath = await openLoopbackHttpProxy(o.url);
+    }
+    if (ctx.cancelled || resumeCtx !== ctx) {
+      closeStreamProxy();
+      return null;
+    }
+    const res = await mod.startAsync({
+      path: sourcePath,
+      bytes: o.bytes,
+      deviceId: ctx.deviceId,
+      startSec: ctx.atSec,
+      paused: ctx.paused,
+      dsdDop: o.dsdDop !== false,
+    });
+    if (res.ok) return res.state;
+    mod.stop();
+    closeStreamProxy();
+    return null;
+  } catch {
+    closeStreamProxy();
+    return null;
+  }
+}
+
+function finishAutoResume(mod: NativeWasapiModule, ctx: ResumeContext): void {
+  if (ctx.timer) clearTimeout(ctx.timer);
+  if (resumeCtx === ctx) resumeCtx = null;
+  try {
+    mod.stop();
+  } catch {
+    // Ignore stop errors after a lost endpoint.
+  }
+  closeStreamProxy();
+  stateListener?.({ ...ctx.lastState, active: false, deviceLost: true, clockFlowing: false });
+}
+
 export function onExclusiveState(listener: (state: ExclusiveState) => void): void {
   stateListener = listener;
 }
 
 export async function startExclusivePlayback(options: ExclusiveStartOptions): Promise<ExclusiveStartResult> {
   const mySeq = ++opSeq;
+  cancelAutoResume();
   const mod = loadNativeAddon();
   const caps = getExclusiveCapabilities();
   if (!mod || !caps.supported) {
@@ -447,6 +645,7 @@ export async function startExclusivePlayback(options: ExclusiveStartOptions): Pr
     deviceId: target.device.id,
     startSec: typeof options.startSec === 'number' && Number.isFinite(options.startSec) ? options.startSec : 0,
     paused: Boolean(options.paused),
+    dsdDop: options.dsdDop !== false,
   });
 
   if (mySeq !== opSeq) {
@@ -458,12 +657,16 @@ export async function startExclusivePlayback(options: ExclusiveStartOptions): Pr
 
   if (!res.ok) closeStreamProxy();
   stateListener?.(res.state);
-  if (res.ok) startPolling(mod);
+  if (res.ok) startPolling(mod, options);
   else stopPolling();
   return res;
 }
 
 export function pauseExclusivePlayback(): void {
+  if (resumeCtx) {
+    resumeCtx.paused = true;
+    return;
+  }
   const mod = loadNativeAddon();
   if (!mod) return;
   mod.pause();
@@ -471,6 +674,10 @@ export function pauseExclusivePlayback(): void {
 }
 
 export function resumeExclusivePlayback(): void {
+  if (resumeCtx) {
+    resumeCtx.paused = false;
+    return;
+  }
   const mod = loadNativeAddon();
   if (!mod) return;
   mod.resume();
@@ -478,14 +685,19 @@ export function resumeExclusivePlayback(): void {
 }
 
 export function seekExclusivePlayback(sec: number): void {
+  const clamped = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  if (resumeCtx) {
+    resumeCtx.atSec = clamped;
+  }
   const mod = loadNativeAddon();
   if (!mod) return;
-  mod.seek(Number.isFinite(sec) ? Math.max(0, sec) : 0);
-  stateListener?.(mod.getState());
+  mod.seek(clamped);
+  if (!resumeCtx) stateListener?.(mod.getState());
 }
 
 export async function stopExclusivePlayback(): Promise<void> {
   opSeq++;
+  cancelAutoResume();
   stopPolling();
   const mod = loadNativeAddon();
   if (mod) await mod.stopAsync().catch(() => mod.stop());
@@ -495,6 +707,7 @@ export async function stopExclusivePlayback(): Promise<void> {
 
 export function disposeExclusiveSync(): void {
   opSeq++;
+  cancelAutoResume();
   stopPolling();
   const mod = loadNativeAddon();
   if (mod) mod.stop();
@@ -505,4 +718,53 @@ export function getExclusivePlaybackState(): ExclusiveState {
   const mod = loadNativeAddon();
   if (!mod) return { ...EMPTY_EXCLUSIVE_STATE };
   return mod.getState();
+}
+
+/** Reads real container codec parameters (rate/depth/channels) from a local audio file. */
+export function probeExclusiveAudioFile(path: string): ExclusiveAudioProbe | null {
+  const mod = loadNativeAddon();
+  if (!mod?.probeFile) return null;
+  try {
+    const probe = mod.probeFile(path);
+    return {
+      ok: Boolean(probe.ok),
+      error: probe.error ?? '',
+      sampleRateHz: Number(probe.sampleRateHz) || 0,
+      bitDepth: Number(probe.bitDepth) || 0,
+      channels: Number(probe.channels) || 0,
+      durationSec: Number(probe.durationSec) || 0,
+      isDsd: Boolean(probe.isDsd),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Queues the next local file for gapless continuation in the active WASAPI stream ('' clears). */
+export function setExclusiveNext(path: string, startSec = 0): void {
+  const mod = loadNativeAddon();
+  mod?.setNext?.(path, Number.isFinite(startSec) ? Math.max(0, startSec) : 0);
+}
+
+/** Sets the DAC endpoint's hardware volume (0..100), leaving the PCM stream untouched. */
+export function setExclusiveVolume(percent: number): void {
+  const mod = loadNativeAddon();
+  if (!mod?.setVolume) return;
+  const v = Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 100;
+  mod.setVolume(v);
+}
+
+/** Lists PCM formats the endpoint accepts in WASAPI Exclusive mode (44.1–384 kHz, 16/24/32-bit). */
+export function probeExclusiveDeviceFormats(deviceId: string): ExclusiveDeviceFormat[] {
+  const mod = loadNativeAddon();
+  if (!mod?.probeDeviceFormats) return [];
+  try {
+    return (mod.probeDeviceFormats(deviceId) ?? []).map((f) => ({
+      sampleRateHz: Number(f.sampleRateHz) || 0,
+      bitDepth: Number(f.bitDepth) || 0,
+      channels: Number(f.channels) || 0,
+    }));
+  } catch {
+    return [];
+  }
 }

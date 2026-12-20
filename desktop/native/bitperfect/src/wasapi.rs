@@ -1,6 +1,7 @@
 use crate::device::friendly_error;
 use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, S_OK};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     IAudioClient, IAudioClock, IAudioRenderClient, IMMDevice, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -58,6 +59,16 @@ fn candidate_wire_formats(source_bits: u32) -> &'static [WireFormatCandidate] {
     }
 }
 
+/// DoP must ride a 24-bit or 32-bit PCM container so the marker byte survives on the wire.
+/// Prefer a true 24-bit container, then the 32-bit/24-valid left-aligned form.
+fn candidate_wire_formats_dop() -> &'static [WireFormatCandidate] {
+    &[
+        WireFormatCandidate { container_bits: 24, valid_bits: 24, extensible: true },
+        WireFormatCandidate { container_bits: 24, valid_bits: 24, extensible: false },
+        WireFormatCandidate { container_bits: 32, valid_bits: 24, extensible: true },
+    ]
+}
+
 fn make_pcm_extensible(
     rate: u32,
     channels: u32,
@@ -108,14 +119,107 @@ pub struct WasapiExclusive {
     pub wire_block_align: usize,
     pub output_valid_bits: u32,
     pub output_container_bits: u32,
+    /// Hardware/endpoint volume control of the DAC, when the driver exposes it.
+    /// This rides the USB Audio feature unit, so it does not touch the PCM bits.
+    pub endpoint_volume: Option<IAudioEndpointVolume>,
+    pub volume_supported: bool,
+    pub volume_percent: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeviceFormatSupport {
+    pub sample_rate_hz: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+}
+
+/// Reports which PCM formats the endpoint accepts in WASAPI Exclusive mode, so the app can
+/// show the DAC's real capabilities instead of guessing. Stereo only; rates from 44.1 to 384 kHz.
+pub fn probe_device_formats(device_id: &str) -> Vec<DeviceFormatSupport> {
+    let _com = crate::device::ComScope::init();
+    let Ok(device) = crate::device::open_output_device(device_id) else {
+        return Vec::new();
+    };
+    let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+        return Vec::new();
+    };
+    // PCM rates including the DoP carriers for DSD64 (176.4 kHz), DSD128 (352.8 kHz),
+    // DSD256 (705.6 kHz), DSD512 (1.4112 MHz) and DSD1024 (2.8224 MHz), plus the 48 kHz family.
+    const RATES: &[u32] = &[
+        44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000, 1411200,
+        1536000, 2822400, 3072000,
+    ];
+    const BITS: &[u32] = &[16, 24, 32];
+    const CHANNELS: u32 = 2;
+    let mut out = Vec::new();
+    for &rate in RATES {
+        for &bits in BITS {
+            let mut ok = false;
+            let ext = if bits == 16 {
+                make_pcm_extensible(rate, CHANNELS, 16, 16)
+            } else if bits == 24 {
+                make_pcm_extensible(rate, CHANNELS, 32, 24)
+            } else {
+                make_pcm_extensible(rate, CHANNELS, 32, 32)
+            };
+            if unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &ext.Format, None) }
+                == S_OK
+            {
+                ok = true;
+            }
+            if !ok && bits == 24 {
+                let ext24 = make_pcm_extensible(rate, CHANNELS, 24, 24);
+                if unsafe {
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &ext24.Format, None)
+                } == S_OK
+                {
+                    ok = true;
+                }
+            }
+            if !ok {
+                let simple = make_pcm_simple(rate, CHANNELS, bits as u16);
+                if unsafe {
+                    client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &simple, None)
+                } == S_OK
+                {
+                    ok = true;
+                }
+            }
+            if ok {
+                out.push(DeviceFormatSupport {
+                    sample_rate_hz: rate,
+                    bit_depth: bits,
+                    channels: CHANNELS,
+                });
+            }
+        }
+    }
+    out
 }
 
 impl WasapiExclusive {
+    pub fn apply_volume(&mut self, percent: f64) -> bool {
+        let Some(ep) = &self.endpoint_volume else {
+            return false;
+        };
+        let level = (percent.clamp(0.0, 100.0) / 100.0) as f32;
+        match unsafe { ep.SetMasterVolumeLevelScalar(level, std::ptr::null()) } {
+            Ok(()) => {
+                self.volume_percent = percent.clamp(0.0, 100.0);
+                true
+            }
+            Err(_) => {
+                self.volume_supported = false;
+                false
+            }
+        }
+    }
     pub fn open(
         device: &IMMDevice,
         sample_rate: u32,
         channels: u32,
         source_bits: u32,
+        dop_container: bool,
     ) -> Result<Self, String> {
         let mut client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
             .map_err(|e| friendly_error(e.code(), "Failed activating WASAPI audio client"))?;
@@ -125,7 +229,12 @@ impl WasapiExclusive {
         let mut use_simple = false;
         let mut matched = false;
 
-        for cand in candidate_wire_formats(source_bits) {
+        let candidates = if dop_container {
+            candidate_wire_formats_dop()
+        } else {
+            candidate_wire_formats(source_bits)
+        };
+        for cand in candidates {
             if cand.extensible {
                 let wfx = make_pcm_extensible(
                     sample_rate,
@@ -171,47 +280,76 @@ impl WasapiExclusive {
         let mut def_period: i64 = 0;
         let mut min_period: i64 = 0;
         let _ = unsafe { client.GetDevicePeriod(Some(&mut def_period), Some(&mut min_period)) };
-        let buffer_dur = min_period.max(def_period.max(200_000)); // >= 20ms in 100ns units
+        // The device's default exclusive period (typically 10 ms on USB DACs) is the lowest
+        // period with enough scheduling headroom to survive OS jitter without dropouts. A 3 ms
+        // minimum period leaves a render callback only 3 ms to run, so prefer at least 10 ms
+        // and only fall back to the device minimum if that is rejected, then 20 ms.
+        let preferred = def_period.max(100_000);
+        let minimum = min_period.max(30_000);
+        let mut candidate_periods: Vec<i64> = vec![preferred];
+        if minimum != preferred {
+            candidate_periods.push(minimum);
+        }
+        if !candidate_periods.contains(&200_000) {
+            candidate_periods.push(200_000);
+        }
 
-        let mut init_res = unsafe {
-            client.Initialize(
-                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                buffer_dur,
-                buffer_dur,
-                fmt_ptr,
-                None,
-            )
-        };
-
-        if let Err(ref e) = init_res {
-            if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
-                if let Ok(unaligned_frames) = unsafe { client.GetBufferSize() } {
-                    if unaligned_frames > 0 {
-                        let aligned_dur = ((10_000.0 * 1_000.0 * (unaligned_frames as f64)
-                            / (sample_rate as f64))
-                            + 0.5) as i64;
-                        client = unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e2| {
-                            friendly_error(e2.code(), "Failed re-activating WASAPI audio client")
-                        })?;
-                        init_res = unsafe {
-                            client.Initialize(
-                                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                aligned_dur,
-                                aligned_dur,
-                                fmt_ptr,
-                                None,
-                            )
-                        };
+        let mut init_ok = false;
+        let mut last_init_err: Option<windows::core::Error> = None;
+        for duration in candidate_periods {
+            let mut attempt_dur = duration;
+            for _ in 0..2 {
+                client = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+                    Ok(c) => c,
+                    Err(e) => {
+                        last_init_err = Some(e);
+                        break;
+                    }
+                };
+                let init_res = unsafe {
+                    client.Initialize(
+                        AUDCLNT_SHAREMODE_EXCLUSIVE,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        attempt_dur,
+                        attempt_dur,
+                        fmt_ptr,
+                        None,
+                    )
+                };
+                match init_res {
+                    Ok(()) => {
+                        init_ok = true;
+                        break;
+                    }
+                    Err(ref e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+                        let unaligned_frames = unsafe { client.GetBufferSize() }.unwrap_or(0);
+                        if unaligned_frames > 0 {
+                            let aligned_dur = ((10_000.0 * 1_000.0 * (unaligned_frames as f64)
+                                / (sample_rate as f64))
+                                + 0.5) as i64;
+                            if aligned_dur > 0 {
+                                attempt_dur = aligned_dur;
+                                continue;
+                            }
+                        }
+                        last_init_err = Some(e.clone());
+                        break;
+                    }
+                    Err(e) => {
+                        last_init_err = Some(e);
+                        break;
                     }
                 }
             }
+            if init_ok {
+                break;
+            }
         }
 
-        if let Err(e) = init_res {
+        if !init_ok {
+            let code = last_init_err.map(|e| e.code()).unwrap_or_default();
             return Err(friendly_error(
-                e.code(),
+                code,
                 "WASAPI Exclusive initialization failed",
             ));
         }
@@ -256,6 +394,17 @@ impl WasapiExclusive {
             Err(_) => (None, 0),
         };
 
+        // USB Audio class DACs expose their feature-unit volume through IAudioEndpointVolume.
+        // That is hardware gain, not a software mixer, so the PCM bits stay untouched.
+        let (endpoint_volume, volume_supported, volume_percent) =
+            match unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+                Ok(ep) => match unsafe { ep.GetMasterVolumeLevelScalar() } {
+                    Ok(level) => (Some(ep), true, (level as f64) * 100.0),
+                    Err(_) => (None, false, 100.0),
+                },
+                Err(_) => (None, false, 100.0),
+            };
+
         let (container_bits, valid_bits, block_align) = if use_simple {
             (
                 chosen_simple.wBitsPerSample as u32,
@@ -281,6 +430,9 @@ impl WasapiExclusive {
             wire_block_align: block_align,
             output_valid_bits: valid_bits,
             output_container_bits: container_bits,
+            endpoint_volume,
+            volume_supported,
+            volume_percent,
         })
     }
 

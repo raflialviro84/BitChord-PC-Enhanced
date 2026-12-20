@@ -60,6 +60,10 @@ vi.mock('shaka-player/dist/shaka-player.compiled', () => {
 
 const mockAddonStreamFor = vi.fn().mockResolvedValue(null);
 const mockStreamForKey = vi.fn();
+let mockBitPerfect = false;
+const mockExclusiveStart = vi.fn();
+const mockExclusiveStop = vi.fn().mockResolvedValue(undefined);
+const mockProbeFile = vi.fn();
 
 vi.mock('@/addons/resolve', async () => {
   const actual = await vi.importActual<typeof import('@/addons/resolve')>('@/addons/resolve');
@@ -71,12 +75,19 @@ vi.mock('@/addons/resolve', async () => {
 });
 
 vi.mock('@/desktop', () => ({
+  loadDesktopSettings: async () => ({ bitPerfectAudio: mockBitPerfect }),
   desktop: {
     platform: 'win32',
     downloads: {
       exists: vi.fn().mockResolvedValue(true),
       save: vi.fn(),
       reveal: vi.fn(),
+    },
+    exclusiveAudio: {
+      supported: async () => true,
+      probeFile: async (...args: unknown[]) => mockProbeFile(...args),
+      start: (...args: unknown[]) => mockExclusiveStart(...args),
+      stop: () => mockExclusiveStop(),
     },
   },
 }));
@@ -114,6 +125,10 @@ import { YouTubeEngine } from './youtube/engine';
 
 beforeEach(() => {
   attachedElement = null;
+  mockBitPerfect = false;
+  mockExclusiveStart.mockReset();
+  mockExclusiveStop.mockReset().mockResolvedValue(undefined);
+  mockProbeFile.mockReset();
   mockShakaAttach.mockClear();
   mockShakaDetach.mockClear();
   mockShakaUnload.mockClear();
@@ -261,6 +276,75 @@ describe('local download playback & transitions', () => {
     expect(mockShakaUnload).toHaveBeenCalled();
     expect(mockShakaDetach).toHaveBeenCalledTimes(1);
     expect(audio.src).toContain('bitchord-local://track/Artist%20-%20Local%20Song.flac');
+  });
+
+  it('plays a downloaded 24-bit file through native WASAPI Exclusive with its real probed format', async () => {
+    mockBitPerfect = true;
+    const localPath = 'C:\\Music\\BitChord\\songs\\Artist - Hi-Res Song.flac';
+    useDownloads.setState({
+      downloaded: { 'yt-hires': localPath },
+      meta: {
+        'yt-hires': {
+          track: {
+            videoId: 'yt-hires',
+            title: 'Hi-Res Song',
+            artists: [{ id: null, name: 'Artist' }],
+            album: { id: null, name: 'Hi-Res Album' },
+            durationSec: 180,
+            explicit: false,
+            thumbnail: null,
+            index: 1,
+            plays: null,
+          },
+          ext: 'flac',
+          sizeBytes: 50 * 1024 * 1024,
+          downloadedAt: 1000,
+        },
+      },
+    });
+    mockProbeFile.mockResolvedValue({
+      ok: true,
+      error: '',
+      sampleRateHz: 96000,
+      bitDepth: 24,
+      channels: 2,
+      durationSec: 180,
+    });
+    mockExclusiveStart.mockResolvedValue({
+      ok: true,
+      error: '',
+      state: {
+        active: true,
+        paused: false,
+        ended: false,
+        deviceLost: false,
+        clockFlowing: true,
+        deviceId: 'dac-ja11',
+        deviceName: 'Headphones (JadeAudio JA11)',
+        currentTimeSec: 0,
+        durationSec: 180,
+        sourceSampleRateHz: 96000,
+        sourceBitDepth: 24,
+        sourceChannels: 2,
+        outputSampleRateHz: 96000,
+        outputBitDepth: 24,
+        outputContainerBits: 32,
+        bufferFrames: 288,
+        latencyMs: 3,
+        error: '',
+      },
+    });
+    const audio = makeFakeAudio();
+    const engine = new YouTubeEngine(audio);
+    const loaded = await engine.load('yt-hires', { autoplay: true });
+
+    expect(mockProbeFile).toHaveBeenCalledWith(localPath);
+    expect(mockExclusiveStart).toHaveBeenCalledWith({ path: localPath, startSec: 0, paused: false, dsdDop: true });
+    expect(engine.isExclusiveActive()).toBe(true);
+    expect(loaded.stream).toMatchObject({ codec: 'FLAC', sampleRateHz: 96000, bitDepth: 24, channels: 2, mode: 'local' });
+    expect(loaded.format).toContain('24-bit');
+    expect(loaded.format).toContain('96 kHz');
+    expect(audio.src).toBe('');
   });
 
   it('reads local download bytes directly in fetchTrackAudio for Automix transitions', async () => {

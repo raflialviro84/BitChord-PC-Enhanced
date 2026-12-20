@@ -18,6 +18,7 @@ import {
   releaseExclusiveSession,
   setActiveExclusivePlayhead,
   startExclusiveForAddon,
+  startExclusiveForLocal,
 } from '@/playback/exclusiveTransport';
 import { isLossless, summary } from '@/addons/format';
 import { mimeTypeFor, MEDIA_SCHEME, proxied } from '@/addons/media';
@@ -250,21 +251,33 @@ export class YouTubeEngine {
     return this.exclusiveSession ? this.exclusiveSession.paused : this.audio.paused;
   }
 
-  syncExclusiveSnapshot(snap: { currentTimeSec: number; durationSec: number; paused: boolean; clockFlowing?: boolean }): void {
+  syncExclusiveSnapshot(snap: {
+    currentTimeSec: number;
+    durationSec: number;
+    paused: boolean;
+    clockFlowing?: boolean;
+    sourceSampleRateHz?: number;
+    sourceBitDepth?: number;
+    sourceChannels?: number;
+  }): void {
     if (!this.exclusiveSession) return;
+    if (snap.sourceSampleRateHz && snap.sourceSampleRateHz > 0) this.exclusiveSession.sampleRateHz = snap.sourceSampleRateHz;
+    if (snap.sourceBitDepth && snap.sourceBitDepth > 0) this.exclusiveSession.bitDepth = snap.sourceBitDepth;
+    if (snap.sourceChannels && snap.sourceChannels > 0) this.exclusiveSession.channels = snap.sourceChannels;
     const now = performance.now();
+    // Track identity (duration, pause state) always follows the engine, even right after a seek.
+    if (snap.durationSec > 0) this.exclusiveSession.durationSec = snap.durationSec;
+    this.exclusiveSession.paused = snap.paused;
+    if (typeof snap.clockFlowing === 'boolean') {
+      this.exclusiveSession.hasFlowSignal = true;
+      this.exclusiveSession.clockFlowing = snap.clockFlowing;
+    }
     if (this.lastExclusiveSeek) {
       const age = now - this.lastExclusiveSeek.atMs;
       if (age < 350 && Math.abs(snap.currentTimeSec - this.lastExclusiveSeek.sec) > 0.35) {
         return;
       }
       if (age >= 350) this.lastExclusiveSeek = null;
-    }
-    if (snap.durationSec > 0) this.exclusiveSession.durationSec = snap.durationSec;
-    this.exclusiveSession.paused = snap.paused;
-    if (typeof snap.clockFlowing === 'boolean') {
-      this.exclusiveSession.hasFlowSignal = true;
-      this.exclusiveSession.clockFlowing = snap.clockFlowing;
     }
     if (snap.paused || !this.exclusiveSession.clockFlowing) {
       this.exclusiveSession.currentTimeSec = snap.currentTimeSec;
@@ -426,7 +439,7 @@ export class YouTubeEngine {
         this.checkCurrent(generation);
         if (local) {
           try {
-            return await this.playLocal(videoId, local, meta, startSec, autoplay, generation, started);
+            return await this.playLocal(videoId, local, meta, startSec, autoplay, generation, started, canUseExclusive);
           } catch (error) {
             if (error instanceof SupersededError) throw error;
             this.clearLocalAudio();
@@ -1403,7 +1416,7 @@ export class YouTubeEngine {
     this.audio.load();
   }
 
-  /** Plays a locally saved file directly through Chromium's media engine with Shaka detached cleanly. */
+  /** Plays a locally saved file directly through native WASAPI Exclusive (Bit-Perfect) or Chromium's media engine. */
   private async playLocal(
     videoId: string,
     local: ResolvedLocalDownload,
@@ -1412,6 +1425,7 @@ export class YouTubeEngine {
     autoplay: boolean,
     generation: number,
     started: number,
+    allowExclusive = true,
   ): Promise<LoadedTrack> {
     if (this.player) {
       await this.player.unload();
@@ -1427,6 +1441,97 @@ export class YouTubeEngine {
     this.onYouTube = null;
 
     this.clearLocalAudio();
+
+    // Read real native container parameters (sample rate / bit depth / channels) so both the
+    // Bit-Perfect transport and shared fallback report the true file format, never a hardcoded 16/44.1.
+    const probe = desktop?.exclusiveAudio?.probeFile
+      ? await desktop.exclusiveAudio.probeFile(local.path).catch(() => null)
+      : null;
+    if (generation !== this.generation) throw new SupersededError('Replaced by a newer load');
+
+    const extCodec = localCodec(local.ext);
+    const codecLabel = localCodecLabel(local.ext);
+    const bitrateKbps =
+      local.meta?.sizeBytes && (probe?.durationSec || local.meta?.track.durationSec || meta?.durationSec)
+        ? Math.round(
+            (local.meta.sizeBytes * 8) /
+              (1000 * (probe?.durationSec || local.meta?.track.durationSec || meta?.durationSec || 1)),
+          ) || null
+        : null;
+    const artwork = local.meta?.track.thumbnail ?? meta?.artworkUrl ?? null;
+    const baseTitle = local.meta?.track.title || meta?.title || '';
+    const baseAuthor = local.meta?.track.artists.map((a) => a.name).join(', ') || meta?.artist || '';
+
+    if (allowExclusive && (await isExclusiveAudioRequested())) {
+      this.checkCurrent(generation);
+      await this.clearExclusiveSessionAsync();
+      this.exclusiveTransitioning = true;
+      try {
+        const exclusive = await startExclusiveForLocal(local.path, startSec, autoplay);
+        if (generation !== this.generation) {
+          if (exclusive?.ok) void releaseExclusiveSession();
+          throw new SupersededError('Replaced by a newer load');
+        }
+        if (exclusive?.ok) {
+          const nativeState = exclusive.state;
+          const durationSec =
+            nativeState.durationSec || probe?.durationSec || local.meta?.track.durationSec || meta?.durationSec || 0;
+          this.exclusiveSession = {
+            durationSec,
+            currentTimeSec: startSec,
+            syncedAtMs: performance.now(),
+            paused: !autoplay,
+            clockFlowing: nativeState.clockFlowing ?? true,
+            hasFlowSignal: typeof nativeState.clockFlowing === 'boolean',
+            sampleRateHz: nativeState.sourceSampleRateHz || probe?.sampleRateHz || 44100,
+            bitDepth: nativeState.sourceBitDepth || probe?.bitDepth || 16,
+            channels: nativeState.sourceChannels || probe?.channels || 2,
+          };
+          setActiveExclusivePlayhead(() => (this.exclusiveSession ? this.currentTimeSec() : null));
+          this.audio.muted = false;
+          trackLog.i(
+            `playing local .${local.ext} via WASAPI Exclusive at ${this.exclusiveSession.sampleRateHz}Hz/${this.exclusiveSession.bitDepth}-bit after ${Math.round(performance.now() - started)}ms`,
+            videoId,
+          );
+          return {
+            videoId,
+            title: baseTitle,
+            author: baseAuthor,
+            durationSec,
+            thumbnails: artwork ? [{ url: artwork, width: 0, height: 0 }] : [],
+            client: 'Local Storage',
+            addon: null,
+            format: summary({
+              codec: extCodec,
+              kbps: bitrateKbps,
+              sampleRateHz: this.exclusiveSession.sampleRateHz,
+              bitDepth: this.exclusiveSession.bitDepth,
+            }),
+            stream: {
+              codec: codecLabel,
+              itag: null,
+              bitrateKbps,
+              sampleRateHz: this.exclusiveSession.sampleRateHz,
+              channels: this.exclusiveSession.channels,
+              bitDepth: this.exclusiveSession.bitDepth,
+              mode: 'local',
+            },
+            loudnessDb: null,
+          };
+        }
+        trackLog.w(
+          `WASAPI Exclusive local skipped (${exclusive?.error ?? 'unavailable'}); playing shared audio`,
+          videoId,
+        );
+      } catch (error) {
+        if (error instanceof SupersededError) throw error;
+        trackLog.w(`WASAPI Exclusive local failed (${describe(error)}); playing shared audio`, videoId);
+      } finally {
+        this.exclusiveTransitioning = false;
+      }
+    }
+
+    this.checkCurrent(generation);
     this.localPlaying = true;
     const audio = this.audio;
     audio.muted = !autoplay;
@@ -1459,7 +1564,7 @@ export class YouTubeEngine {
     this.checkCurrent(generation);
 
     const mediaDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.round(audio.duration) : 0;
-    const durationSec = mediaDuration || local.meta?.track.durationSec || meta?.durationSec || 0;
+    const durationSec = mediaDuration || Math.round(probe?.durationSec ?? 0) || local.meta?.track.durationSec || meta?.durationSec || 0;
     if (startSec > 0 && (!durationSec || startSec < durationSec)) {
       audio.currentTime = startSec;
     }
@@ -1475,44 +1580,29 @@ export class YouTubeEngine {
     }
     await this.firstAudio(generation);
 
-    const extCodecMap: Record<string, string> = {
-      flac: 'FLAC',
-      m4a: 'AAC',
-      mp4: 'AAC',
-      aac: 'AAC',
-      alac: 'ALAC',
-      mp3: 'MP3',
-      opus: 'Opus',
-      ogg: 'Vorbis',
-      wav: 'PCM',
-      webm: 'Opus',
-    };
-    const codec = extCodecMap[local.ext.toLowerCase()] ?? local.ext.toUpperCase();
-    const bitrateKbps =
-      local.meta?.sizeBytes && durationSec > 0
-        ? Math.round((local.meta.sizeBytes * 8) / (durationSec * 1000)) || null
-        : null;
-    const format = [codec, bitrateKbps ? `${bitrateKbps}kbps` : null].filter(Boolean).join(' ');
-    const artwork = local.meta?.track.thumbnail ?? meta?.artworkUrl ?? null;
+    const sampleRateHz = probe?.sampleRateHz || null;
+    const bitDepth = probe?.bitDepth || null;
+    const channels = probe?.channels || null;
+    const format = summary({ codec: extCodec, kbps: bitrateKbps, sampleRateHz, bitDepth });
 
     trackLog.i(`playing local .${local.ext} after ${Math.round(performance.now() - started)}ms`, videoId);
 
     return {
       videoId,
-      title: local.meta?.track.title || meta?.title || '',
-      author: local.meta?.track.artists.map((a) => a.name).join(', ') || meta?.artist || '',
+      title: baseTitle,
+      author: baseAuthor,
       durationSec,
       thumbnails: artwork ? [{ url: artwork, width: 0, height: 0 }] : [],
       client: 'Local Storage',
       addon: null,
       format,
       stream: {
-        codec,
+        codec: codecLabel,
         itag: null,
         bitrateKbps,
-        sampleRateHz: codec === 'FLAC' || codec === 'ALAC' ? 44100 : null,
-        channels: 2,
-        bitDepth: codec === 'FLAC' || codec === 'ALAC' ? 16 : null,
+        sampleRateHz,
+        channels,
+        bitDepth,
         mode: 'local',
       },
       loudnessDb: null,
@@ -1541,6 +1631,52 @@ export class YouTubeEngine {
       }
     }
     collectGarbage();
+  }
+}
+
+/** Local file extension to Symphonia/Summary codec id (lowercase). */
+function localCodec(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case 'flac':
+      return 'flac';
+    case 'm4a':
+    case 'mp4':
+    case 'aac':
+      return 'aac';
+    case 'alac':
+      return 'alac';
+    case 'mp3':
+      return 'mp3';
+    case 'opus':
+    case 'webm':
+      return 'opus';
+    case 'ogg':
+      return 'vorbis';
+    case 'wav':
+      return 'wav';
+    case 'aiff':
+      return 'aiff';
+    default:
+      return ext.toLowerCase();
+  }
+}
+
+/** Local file extension to the display label used in stream stats. */
+function localCodecLabel(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case 'wav':
+      return 'PCM';
+    case 'ogg':
+      return 'Vorbis';
+    case 'm4a':
+    case 'mp4':
+    case 'aac':
+      return 'AAC';
+    case 'opus':
+    case 'webm':
+      return 'Opus';
+    default:
+      return ext.toUpperCase();
   }
 }
 

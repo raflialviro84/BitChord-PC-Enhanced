@@ -1,3 +1,4 @@
+use crate::dsd::DsdReader;
 use crate::http_source::LoopbackHttpSource;
 use std::fs::File;
 use std::io::Cursor;
@@ -11,6 +12,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
+#[derive(Clone)]
 pub enum AudioSource {
     File(String),
     Memory(Vec<u8>),
@@ -23,6 +25,10 @@ pub struct StreamInfo {
     pub channels: u32,
     pub source_bits: u32,
     pub duration_sec: f64,
+    /// True when the source is DSD (DSF/DFF).
+    pub is_dsd: bool,
+    /// True when the DSD source is passed to the DAC as native DoP; false when decoded to PCM.
+    pub is_dop: bool,
 }
 
 pub enum DecodeStep {
@@ -33,7 +39,7 @@ pub enum DecodeStep {
     Eof,
 }
 
-pub struct AudioDecoder {
+pub struct PcmDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -55,7 +61,7 @@ fn parse_alac_cookie(extra: &[u8]) -> Option<(u32, u32, u32)> {
     Some((sample_rate, channels, bit_depth))
 }
 
-impl AudioDecoder {
+impl PcmDecoder {
     pub fn open(source: AudioSource) -> Result<Self, String> {
         let mut hint = Hint::new();
         let media_source: Box<dyn MediaSource> = match source {
@@ -152,6 +158,8 @@ impl AudioDecoder {
                 channels,
                 source_bits,
                 duration_sec,
+                is_dsd: false,
+                is_dop: false,
             },
             skip_until_frame: None,
             need_align_after_seek: false,
@@ -310,7 +318,7 @@ impl AudioDecoder {
 }
 
 #[inline(always)]
-fn push_left_aligned_i32(dst: &mut Vec<u8>, sample: i32, wire_bytes: usize) {
+pub(crate) fn push_left_aligned_i32(dst: &mut Vec<u8>, sample: i32, wire_bytes: usize) {
     let b = (sample as u32).to_le_bytes();
     match wire_bytes {
         4 => dst.extend_from_slice(&b),
@@ -431,6 +439,94 @@ pub fn encode_audio_buffer_to_wire(
                     push_left_aligned_i32(dst, v, wire_bytes);
                 }
             }
+        }
+    }
+}
+
+enum DecoderBackend {
+    Pcm(PcmDecoder),
+    Dsd(DsdReader),
+}
+
+/// Unified native decoder: Symphonia-backed PCM decode for FLAC/ALAC/WAV/AIFF/MP3/AAC/Vorbis/Opus,
+/// plus DSF/DFF (DSD) sources sent as raw DSD in DoP frames (DAC DSD mode) or, on fallback,
+/// converted to high-rate 24-bit PCM for WASAPI Exclusive.
+pub struct AudioDecoder {
+    backend: DecoderBackend,
+    pub info: StreamInfo,
+}
+
+impl AudioDecoder {
+    pub fn open(source: AudioSource) -> Result<Self, String> {
+        Self::open_with_dsd_mode(source, true)
+    }
+
+    pub fn open_with_dsd_mode(source: AudioSource, dsd_dop: bool) -> Result<Self, String> {
+        if let AudioSource::File(path) = &source {
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".dsf") || lower.ends_with(".dff") {
+                let dsd = DsdReader::open(path, dsd_dop)?;
+                let info = dsd.stream_info();
+                return Ok(Self {
+                    backend: DecoderBackend::Dsd(dsd),
+                    info,
+                });
+            }
+        }
+        let pcm = PcmDecoder::open(source)?;
+        let info = pcm.info.clone();
+        Ok(Self {
+            backend: DecoderBackend::Pcm(pcm),
+            info,
+        })
+    }
+
+    /// Marker byte the active DoP decoder will emit next (None for PCM/decoded streams).
+    pub fn dop_next_marker(&self) -> Option<u8> {
+        match &self.backend {
+            DecoderBackend::Dsd(d) if d.is_dop() => Some(d.dop_next_marker()),
+            _ => None,
+        }
+    }
+
+    pub fn set_dop_next_marker(&mut self, marker: u8) {
+        if let DecoderBackend::Dsd(d) = &mut self.backend {
+            if d.is_dop() {
+                d.set_dop_next_marker(marker);
+            }
+        }
+    }
+
+    pub fn seek(&mut self, target_sec: f64) -> u64 {
+        match &mut self.backend {
+            DecoderBackend::Pcm(d) => d.seek(target_sec),
+            DecoderBackend::Dsd(d) => d.seek(target_sec),
+        }
+    }
+
+    pub fn decode_next_into_wire(
+        &mut self,
+        dst: &mut Vec<u8>,
+        wire_bytes_per_sample: usize,
+    ) -> Result<DecodeStep, String> {
+        match &mut self.backend {
+            DecoderBackend::Pcm(d) => d.decode_next_into_wire(dst, wire_bytes_per_sample),
+            DecoderBackend::Dsd(d) => d.decode_next_into_wire(dst, wire_bytes_per_sample),
+        }
+    }
+
+    /// DSD fallback: halve the decoded PCM rate when the DAC rejects the current one.
+    pub fn lower_sample_rate(&mut self) -> bool {
+        match &mut self.backend {
+            DecoderBackend::Dsd(d) => {
+                if d.lower_sample_rate() {
+                    self.info = d.stream_info();
+                    true
+                } else {
+                    false
+                }
+            }
+            DecoderBackend::Pcm(_) => false,
         }
     }
 }

@@ -3,7 +3,7 @@ import manifestFixture from '../../../fixtures/addon/manifest.json';
 import searchFixture from '../../../fixtures/addon/search-let-down.json';
 import streamFixture from '../../../fixtures/addon/stream-let-down.json';
 import { ranked, sharesArtist, withinSeconds } from '@/data/match/trackMatcher';
-import { endpoint, manifestUrl, normalizeBase, redact } from './client';
+import { bestQualityOption, endpoint, manifestUrl, normalizeBase, pickQualityOption, redact } from './client';
 import { formatOf, isBetter, isLossless, qualityTier, summary, unplayable } from './format';
 import { mimeTypeFor } from './media';
 import { asFlag, parseManifest, parseSearch, parseStream, qualityOptions } from './models';
@@ -31,6 +31,15 @@ describe('addon URLs', () => {
 
   it('hides path and query (they hold the token) in logs', () => {
     expect(redact(`https://addon.example/${TOKEN}/quality?sources=tidal`)).toBe('https://addon.example/***');
+  });
+
+  it('prefers the addon hi-res 24-bit quality option over 16-bit, and honors lossless downloads', () => {
+    expect(bestQualityOption(['16-bit', '24-bit'])).toBe('24-bit');
+    expect(bestQualityOption(['LOSSLESS', 'HI_RES_LOSSLESS'])).toBe('HI_RES_LOSSLESS');
+    expect(pickQualityOption(['16-bit', '24-bit'], 'hires')).toBe('24-bit');
+    expect(pickQualityOption(['LOSSLESS', 'HI_RES_LOSSLESS'], 'hires')).toBe('HI_RES_LOSSLESS');
+    expect(pickQualityOption(['LOSSLESS', 'HI_RES_LOSSLESS'], 'lossless')).toBe('LOSSLESS');
+    expect(pickQualityOption(['320kbps', 'FLAC'], 'hires')).toBe('FLAC');
   });
 });
 

@@ -126,6 +126,11 @@ impl PcmRingBuffer {
         let inner = self.inner.lock().unwrap();
         inner.eof && inner.size == 0
     }
+
+    /// True once the decoder has reached the end of its last source (data may still be buffered).
+    pub fn is_eof_marked(&self) -> bool {
+        self.inner.lock().unwrap().eof
+    }
 }
 
 #[cfg(test)]

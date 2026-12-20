@@ -44,6 +44,39 @@ const PROBE_QUERY = 'music';
 const ATMOS_KEY = 'atmos';
 const ATMOS_OFF = /^(0|false|off|no|none|never|stereo)$/i;
 
+/** Picks the best declared `quality` value: hi-res first, then lossless, otherwise the first option. */
+const HI_RES_QUALITY = /hi[-_ ]?res|24[-_ ]?bit|192|hi.?res/i;
+const LOSSLESS_QUALITY = /lossless|flac|alac|cd/i;
+export function bestQualityOption(options: readonly string[]): string | null {
+  if (!options.length) return null;
+  return (
+    options.find((value) => HI_RES_QUALITY.test(value)) ??
+    options.find((value) => LOSSLESS_QUALITY.test(value)) ??
+    options[0] ??
+    null
+  );
+}
+
+/**
+ * Resolves a requested quality (`hires`, `lossless`, or an exact option value) against
+ * the addon's declared list. Hi-res picks the addon's 24-bit/192 kHz option when it has
+ * one; lossless prefers its CD-lossless option. Falls back to the best declared option.
+ */
+export function pickQualityOption(options: readonly string[], preference?: string | null): string | null {
+  if (!options.length) return null;
+  if (preference) {
+    if (options.includes(preference)) return preference;
+    if (HI_RES_QUALITY.test(preference)) {
+      const hiRes = options.find((value) => HI_RES_QUALITY.test(value));
+      if (hiRes) return hiRes;
+    } else if (LOSSLESS_QUALITY.test(preference)) {
+      const lossless = options.find((value) => LOSSLESS_QUALITY.test(value) && !HI_RES_QUALITY.test(value));
+      if (lossless) return lossless;
+    }
+  }
+  return bestQualityOption(options);
+}
+
 /**
  * A base URL from whatever was pasted: the addon's root or any `.json`
  * document under it, with the document dropped. The query is kept, and goes
@@ -180,8 +213,8 @@ export class AddonClient {
   }
 
   /** A playable URL for one of the addon's own ids. [stereoOnly]: a stereo row picked by hand. */
-  async stream(trackId: string, stereoOnly = false): Promise<AddonStream> {
-    const params = await this.settingsFor(stereoOnly);
+  async stream(trackId: string, stereoOnly = false, qualityOverride?: string | null): Promise<AddonStream> {
+    const params = await this.settingsFor(stereoOnly, qualityOverride);
     return this.streams.get(keyOf(trackId, JSON.stringify(params)), async () =>
       parseStream(await this.fetchJson(endpoint(this.baseUrl, ['stream', trackId], params))),
     );
@@ -190,20 +223,22 @@ export class AddonClient {
   /**
    * The query parameters every request carries (AddonClient.settingsFor): the
    * addon's declared defaults first, then `quality` set to the listener's pick
-   * from the addon's own list, else its first option. Desktop always asks for
-   * the best: there is no metered connection to budget for. The manifest is
-   * read best-effort, so an addon whose manifest is briefly down still searches.
+   * from the addon's own list, else the best lossless/hi-res option.
+   * Desktop always asks for the best: there is no metered connection to budget for.
+   * The manifest is read best-effort, so an addon whose manifest is briefly down still searches.
    */
-  private async settingsFor(stereoOnly: boolean): Promise<Record<string, string>> {
+  private async settingsFor(stereoOnly: boolean, qualityOverride?: string | null): Promise<Record<string, string>> {
     const manifest = await this.manifest().catch(() => null);
     const declared = manifest?.settings ?? [];
     const params: Record<string, string> = {};
     for (const setting of declared) if (setting.key && setting.defaultValue !== null) params[setting.key] = setting.defaultValue;
     const options = declared.find((s) => s.key === QUALITY_KEY)?.options.map((o) => o.value) ?? [];
-    const chosen = !manifest
-      ? this.pickedQuality
-      : ((this.pickedQuality && options.includes(this.pickedQuality) ? this.pickedQuality : null) ?? options[0] ?? null);
-    params[QUALITY_KEY] = chosen ?? 'LOSSLESS';
+    const override = qualityOverride ? pickQualityOption(options, qualityOverride) : null;
+    const picked =
+      this.pickedQuality && (!manifest || options.includes(this.pickedQuality)) ? this.pickedQuality : null;
+    const chosen = override ?? picked ?? (manifest ? bestQualityOption(options) : null);
+    const hiResFallback = qualityOverride && HI_RES_QUALITY.test(qualityOverride);
+    params[QUALITY_KEY] = chosen ?? (hiResFallback ? 'HI_RES' : 'LOSSLESS');
     if (stereoOnly) {
       const atmos = declared.find((s) => s.key === ATMOS_KEY);
       if (!atmos) delete params[ATMOS_KEY];

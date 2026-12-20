@@ -22,6 +22,7 @@ import {
   type AddonConfig,
   type AddonHealth,
 } from '@/addons/store';
+import { bestQualityOption } from '@/addons/client';
 import { Toggle } from './IntegrationSettings';
 import { settingsUi } from './settingsStyles';
 
@@ -143,14 +144,18 @@ function AddonRow({ source, first, last }: { source: AddonConfig; first: boolean
         </div>
       </div>
       <div className="flex flex-none items-center gap-1.5">
-        {source.qualityOptions.length > 1 && (
-          <Select<string>
-            label={`Quality for ${addonName(source)}`}
-            value={source.pickedQuality ?? source.qualityOptions[0]!.value}
-            options={source.qualityOptions.map((o) => ({ value: o.value, label: o.label }))}
-            onChange={(value) => addonsEditor.setPickedQuality(source.id, value === source.qualityOptions[0]!.value ? null : value)}
-          />
-        )}
+        {source.qualityOptions.length > 1 && (() => {
+          const defaultQuality =
+            bestQualityOption(source.qualityOptions.map((o) => o.value)) ?? source.qualityOptions[0]!.value;
+          return (
+            <Select<string>
+              label={`Quality for ${addonName(source)}`}
+              value={source.pickedQuality ?? defaultQuality}
+              options={source.qualityOptions.map((o) => ({ value: o.value, label: o.label }))}
+              onChange={(value) => addonsEditor.setPickedQuality(source.id, value === defaultQuality ? null : value)}
+            />
+          );
+        })()}
         <button className={iconButton} disabled={first} onClick={() => addonsEditor.move(source.id, -1)} aria-label="Ask it earlier">
           <ChevronUp size={16} />
         </button>

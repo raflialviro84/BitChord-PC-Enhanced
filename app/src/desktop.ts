@@ -18,6 +18,8 @@ export interface DesktopSettings {
   bitPerfectDeviceId?: string | null;
   /** When auto-selecting, only engage exclusive mode if an external DAC / speaker / headphone is active. */
   bitPerfectAutoExternalOnly?: boolean;
+  /** Send DSF/DFF as native DoP (DAC DSD mode); false decodes DSD to PCM. Default true. */
+  bitPerfectDsdDop?: boolean;
 }
 
 /** Bit-Perfect is Windows-only (WASAPI Exclusive). */
@@ -82,6 +84,22 @@ export interface ExclusiveAudioState {
   bufferFrames: number;
   latencyMs: number;
   error: string;
+  volumePercent?: number;
+  volumeSupported?: boolean;
+  underruns?: number;
+  gaplessTransitions?: number;
+  trackSeq?: number;
+  currentPath?: string;
+  isDsd?: boolean;
+  /** True when DSD is sent to the DAC as native DoP; false when decoded to PCM. */
+  isDop?: boolean;
+  waitingForDevice?: boolean;
+}
+
+export interface ExclusiveDeviceFormat {
+  sampleRateHz: number;
+  bitDepth: number;
+  channels: number;
 }
 
 export interface ExclusiveStartResult {
@@ -89,6 +107,16 @@ export interface ExclusiveStartResult {
   error: string;
   fallbackReason?: string;
   state: ExclusiveAudioState;
+}
+
+export interface ExclusiveAudioProbe {
+  ok: boolean;
+  error: string;
+  sampleRateHz: number;
+  bitDepth: number;
+  channels: number;
+  durationSec: number;
+  isDsd?: boolean;
 }
 
 export interface SavedPlayback {
@@ -240,6 +268,7 @@ interface DesktopApi {
     capabilities?(): Promise<ExclusiveCapabilities | null>;
     listDevices(): Promise<ExclusiveOutputDevice[]>;
     state(): Promise<ExclusiveAudioState | null>;
+    probeFile?(path: string): Promise<ExclusiveAudioProbe | null>;
     start(options: {
       path?: string;
       url?: string;
@@ -248,10 +277,16 @@ interface DesktopApi {
       autoExternalOnly?: boolean;
       startSec?: number;
       paused?: boolean;
+      dsdDop?: boolean;
     }): Promise<ExclusiveStartResult | null>;
     pause(): Promise<void>;
     resume(): Promise<void>;
     seek(sec: number): Promise<void>;
+    /** Queues the next local file for gapless continuation in the same WASAPI stream ('' clears). */
+    setNext?(path: string, startSec?: number): Promise<void>;
+    /** DAC endpoint hardware volume, 0..100. Does not touch the PCM stream. */
+    setVolume?(percent: number): Promise<void>;
+    probeDeviceFormats?(deviceId: string): Promise<ExclusiveDeviceFormat[]>;
     stop(): Promise<void>;
     onStateChange(callback: (state: ExclusiveAudioState) => void): () => void;
   };

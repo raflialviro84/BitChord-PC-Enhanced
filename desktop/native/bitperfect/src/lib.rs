@@ -1,10 +1,12 @@
 mod decode;
 mod device;
+mod dsd;
 mod http_source;
 mod ring;
 mod session;
 mod wasapi;
 
+use crate::decode::{AudioDecoder, AudioSource};
 use crate::device::{enumerate_output_devices, OutputDeviceInfo};
 use crate::session::{ExclusiveSession, ExclusiveStateSnapshot};
 use napi::bindgen_prelude::{AsyncTask, Uint8Array};
@@ -68,6 +70,21 @@ pub struct JsExclusiveState {
     pub buffer_frames: u32,
     pub latency_ms: f64,
     pub error: String,
+    pub volume_percent: f64,
+    pub volume_supported: bool,
+    pub underruns: u32,
+    pub gapless_transitions: u32,
+    pub track_seq: u32,
+    pub current_path: String,
+    pub is_dsd: bool,
+    pub is_dop: bool,
+}
+
+#[napi(object)]
+pub struct JsDeviceFormat {
+    pub sample_rate_hz: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
 }
 
 impl From<ExclusiveStateSnapshot> for JsExclusiveState {
@@ -91,6 +108,14 @@ impl From<ExclusiveStateSnapshot> for JsExclusiveState {
             buffer_frames: s.buffer_frames,
             latency_ms: s.latency_ms,
             error: s.error,
+            volume_percent: s.volume_percent,
+            volume_supported: s.volume_supported,
+            underruns: s.underruns.min(u32::MAX as u64) as u32,
+            gapless_transitions: s.gapless_transitions.min(u32::MAX as u64) as u32,
+            track_seq: s.track_seq.min(u32::MAX as u64) as u32,
+            current_path: s.current_path,
+            is_dsd: s.is_dsd,
+            is_dop: s.is_dop,
         }
     }
 }
@@ -102,6 +127,8 @@ pub struct JsStartOptions {
     pub device_id: Option<String>,
     pub start_sec: Option<f64>,
     pub paused: Option<bool>,
+    /// True: send DSF/DFF as native DoP (DAC decodes DSD); false: decode to PCM. Default true.
+    pub dsd_dop: Option<bool>,
 }
 
 #[napi(object)]
@@ -109,6 +136,42 @@ pub struct JsStartResult {
     pub ok: bool,
     pub error: String,
     pub state: JsExclusiveState,
+}
+
+#[napi(object)]
+pub struct JsAudioProbe {
+    pub ok: bool,
+    pub error: String,
+    pub sample_rate_hz: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+    pub duration_sec: f64,
+    pub is_dsd: bool,
+}
+
+/// Reads native container/codec parameters of a local audio file without playing it.
+#[napi]
+pub fn probe_file(path: String) -> JsAudioProbe {
+    match AudioDecoder::open(AudioSource::File(path)) {
+        Ok(decoder) => JsAudioProbe {
+            ok: true,
+            error: String::new(),
+            sample_rate_hz: decoder.info.sample_rate,
+            bit_depth: decoder.info.source_bits,
+            channels: decoder.info.channels,
+            duration_sec: decoder.info.duration_sec,
+            is_dsd: decoder.info.is_dsd,
+        },
+        Err(error) => JsAudioProbe {
+            ok: false,
+            error,
+            sample_rate_hz: 0,
+            bit_depth: 0,
+            channels: 0,
+            duration_sec: 0.0,
+            is_dsd: false,
+        },
+    }
 }
 
 #[napi]
@@ -125,9 +188,10 @@ fn run_start(
     device_id: String,
     start_sec: f64,
     paused: bool,
+    dsd_dop: bool,
 ) -> (bool, String, ExclusiveStateSnapshot) {
     let mut session = global_session().lock().unwrap();
-    match session.start(path, bytes, device_id, start_sec, paused) {
+    match session.start(path, bytes, device_id, start_sec, paused, dsd_dop) {
         Ok(()) => (true, String::new(), session.state()),
         Err(err) => (false, err, session.state()),
     }
@@ -140,8 +204,9 @@ pub fn start(options: JsStartOptions) -> JsStartResult {
     let device_id = options.device_id.unwrap_or_default();
     let start_sec = options.start_sec.unwrap_or(0.0);
     let paused = options.paused.unwrap_or(false);
+    let dsd_dop = options.dsd_dop.unwrap_or(true);
 
-    let (ok, error, state) = run_start(path, bytes, device_id, start_sec, paused);
+    let (ok, error, state) = run_start(path, bytes, device_id, start_sec, paused, dsd_dop);
     JsStartResult {
         ok,
         error,
@@ -155,6 +220,7 @@ pub struct StartTask {
     device_id: String,
     start_sec: f64,
     paused: bool,
+    dsd_dop: bool,
 }
 
 impl Task for StartTask {
@@ -171,6 +237,7 @@ impl Task for StartTask {
             device_id,
             self.start_sec,
             self.paused,
+            self.dsd_dop,
         ))
     }
 
@@ -191,6 +258,7 @@ pub fn start_async(options: JsStartOptions) -> AsyncTask<StartTask> {
         device_id: options.device_id.unwrap_or_default(),
         start_sec: options.start_sec.unwrap_or(0.0),
         paused: options.paused.unwrap_or(false),
+        dsd_dop: options.dsd_dop.unwrap_or(true),
     };
     AsyncTask::new(task)
 }
@@ -240,4 +308,33 @@ pub fn stop() {
 pub fn get_state() -> JsExclusiveState {
     let state = global_session().lock().unwrap().state();
     JsExclusiveState::from(state)
+}
+
+/// Queues the next local file for seamless gapless continuation in the same WASAPI stream.
+/// Empty path cancels a previously queued track.
+#[napi]
+pub fn set_next(path: String, start_sec: Option<f64>) {
+    global_session()
+        .lock()
+        .unwrap()
+        .set_next(path, start_sec.unwrap_or(0.0));
+}
+
+/// Sets the DAC endpoint's hardware volume in percent (0..100).
+#[napi]
+pub fn set_volume(percent: f64) {
+    global_session().lock().unwrap().set_volume(percent);
+}
+
+/// Lists PCM formats the endpoint accepts in WASAPI Exclusive mode.
+#[napi]
+pub fn probe_device_formats(device_id: String) -> Vec<JsDeviceFormat> {
+    wasapi::probe_device_formats(&device_id)
+        .into_iter()
+        .map(|f| JsDeviceFormat {
+            sample_rate_hz: f.sample_rate_hz,
+            bit_depth: f.bit_depth,
+            channels: f.channels,
+        })
+        .collect()
 }

@@ -1,5 +1,5 @@
 import { AudioLines, AudioWaveform, Gauge, ListMusic, MonitorSmartphone, RefreshCw, Speaker } from 'lucide-react';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { PageHeader } from '@/components/PageHeader';
 import { Select } from '@/components/Select';
 import { config } from '@/config';
@@ -13,9 +13,11 @@ import {
   useExclusiveDevices,
   useExclusiveSupported,
   useSetDesktopSettings,
+  type ExclusiveDeviceFormat,
 } from '@/desktop';
 import { useParty } from '@/party/listenTogether';
 import { AUTOMIX_BARS } from '@/playback/automix/choices';
+import { getExclusiveFallbackReason, probeExclusiveDeviceFormats } from '@/playback/exclusiveTransport';
 import { useTurnOnAutomix } from '@/shell/AutomixWarning';
 import { BitPerfectMark } from '@/shell/QualityBadge';
 import { CROSSFADE_CHOICES, usePlayer } from '@/state/player';
@@ -24,10 +26,41 @@ import { settingsUi } from './settingsStyles';
 
 const AUTO_EXTERNAL_VALUE = '__auto__';
 
+/** PCM carrier rates needed for native DSD (DoP): each carries 16 DSD bits per channel per frame. */
+const DOP_DSD_CARRIERS: { label: string; pcmRateHz: number }[] = [
+  { label: 'DSD64', pcmRateHz: 176400 },
+  { label: 'DSD128', pcmRateHz: 352800 },
+  { label: 'DSD256', pcmRateHz: 705600 },
+  { label: 'DSD512', pcmRateHz: 1411200 },
+  { label: 'DSD1024', pcmRateHz: 2822400 },
+];
+
+/** DSD rates the DAC can take natively (DoP), from its real 24-bit exclusive PCM formats. */
+function nativeDsdRates(formats: ExclusiveDeviceFormat[]): string[] {
+  return DOP_DSD_CARRIERS.filter((carrier) =>
+    formats.some((f) => f.sampleRateHz === carrier.pcmRateHz && f.bitDepth >= 24),
+  ).map((carrier) => carrier.label);
+}
+
 function formatRateKhz(hz: number): string {
   if (!hz) return '';
   const khz = hz / 1000;
   return Number.isInteger(khz) ? `${khz} kHz` : `${khz.toFixed(1)} kHz`;
+}
+
+function formatRateList(rates: number[]): string {
+  return [...new Set(rates)]
+    .sort((a, b) => a - b)
+    .map((hz) => (hz % 1000 === 0 ? `${hz / 1000}` : `${+(hz / 1000).toFixed(1)}`))
+    .join(' / ');
+}
+
+/** "24-bit @ 44.1 / 48 / 96 kHz · 32-bit @ 44.1 / 48 kHz" from a real exclusive-mode probe. */
+function summarizeFormats(formats: ExclusiveDeviceFormat[]): string {
+  const depths = [...new Set(formats.map((f) => f.bitDepth))].sort((a, b) => a - b);
+  return depths
+    .map((bits) => `${bits}-bit @ ${formatRateList(formats.filter((f) => f.bitDepth === bits).map((f) => f.sampleRateHz))} kHz`)
+    .join(' · ');
 }
 
 /** Playback settings: autoplay, crossfade, automix, nerd stats, and experimental direct DAC output. */
@@ -53,6 +86,40 @@ export default function PlaybackSettingsPage() {
   const supportsPlatformAudio = !BIT_PERFECT_HIDDEN && config.desktop && caps?.backend === 'wasapi';
 
   const devices = useExclusiveDevices(Boolean(supportsPlatformAudio && exclusiveSupported.data));
+
+  // The DAC whose real exclusive-mode formats we report: the chosen one, or the first external DAC in Auto.
+  const probeDevice = useMemo((): { id: string; name: string } | null => {
+    const list = devices.data ?? [];
+    if (deviceId) {
+      const picked = list.find((d) => d.id === deviceId);
+      return picked ? { id: picked.id, name: picked.name } : { id: deviceId, name: 'Selected device' };
+    }
+    const external = list.filter((d) => d.isExternal && !isBluetoothOutputDevice(d));
+    const picked = external.find((d) => /usb/i.test(d.enumerator)) ?? external[0] ?? list.find(isBitPerfectEligibleDevice);
+    return picked ? { id: picked.id, name: picked.name } : null;
+  }, [deviceId, devices.data]);
+
+  const [formats, setFormats] = useState<ExclusiveDeviceFormat[] | null>(null);
+  const [formatsProbing, setFormatsProbing] = useState(false);
+  const [probeNonce, setProbeNonce] = useState(0);
+  const probeDeviceId = probeDevice?.id ?? '';
+  useEffect(() => {
+    if (!supportsPlatformAudio || !exclusiveOn || !probeDeviceId) {
+      setFormats(null);
+      setFormatsProbing(false);
+      return;
+    }
+    let live = true;
+    setFormatsProbing(true);
+    void probeExclusiveDeviceFormats(probeDeviceId).then((list) => {
+      if (!live) return;
+      setFormats(list);
+      setFormatsProbing(false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [exclusiveOn, probeDeviceId, probeNonce, supportsPlatformAudio]);
 
   useEffect(() => {
     if (!supportsPlatformAudio || !exclusiveSupported.data || typeof navigator === 'undefined' || !navigator.mediaDevices) return;
@@ -81,10 +148,14 @@ export default function PlaybackSettingsPage() {
   }, [deviceId, devices.data]);
 
   const activeSummary = useMemo(() => {
+    const fallbackReason = getExclusiveFallbackReason();
     if (caps && !caps.supported) {
       return caps.reason ?? `${caps.backendLabel} unavailable on ${caps.osName}`;
     }
     if (!exclusiveOn) return 'Off — standard system audio mixer';
+    if (exclusiveState?.waitingForDevice) {
+      return `Waiting for ${exclusiveState.deviceName || 'DAC'} to reconnect — playback resumes automatically`;
+    }
     if (exclusiveState?.active) {
       return `Active (${caps?.backendLabel ?? 'Direct'}): ${exclusiveState.deviceName} · ${exclusiveState.outputBitDepth}-bit / ${formatRateKhz(exclusiveState.outputSampleRateHz)}`;
     }
@@ -96,6 +167,7 @@ export default function PlaybackSettingsPage() {
     if (!deviceId && extCount === 0) {
       return 'Waiting for an external speaker or USB DAC (built-in speakers & Bluetooth stay on OS mixer)';
     }
+    if (fallbackReason) return `Standby — ${fallbackReason}`;
     return 'Standby — engages automatically on Lossless, Addon, or local audio tracks';
   }, [caps, deviceId, devices.data, exclusiveOn, exclusiveState]);
 
@@ -209,7 +281,7 @@ export default function PlaybackSettingsPage() {
               <Toggle
                 label={`${caps?.backendLabel ?? 'Exclusive'} Pass-Through`}
                 detail={
-                  'Bypass the Windows audio mixer and send native PCM directly to external speakers or USB DACs at the track’s original sample rate.'
+                  'Bypass the Windows audio mixer and send native PCM or raw DSD (DoP) directly to external speakers or USB DACs at the track’s original sample rate.'
                 }
                 icon={<BitPerfectMark className="h-3 w-[18px]" />}
                 checked={exclusiveOn}
@@ -239,6 +311,33 @@ export default function PlaybackSettingsPage() {
                     </label>
                   )}
 
+                  {exclusiveSupported.data && (
+                    <label className={settingsUi.controlRow}>
+                      <span className={settingsUi.rowIcon} aria-hidden="true">
+                        <AudioWaveform size={18} />
+                      </span>
+                      <span className={settingsUi.rowText}>
+                        <span>DSD Output</span>
+                        <span className={settingsUi.rowDetail}>
+                          DAC Native sends raw DSD to the DAC via DoP so the DAC decodes it in DSD mode
+                          (DSD64 → 176.4 kHz, DSD128 → 352.8 kHz, DSD256 → 705.6 kHz, DSD512 → 1.4112 MHz, DSD1024 → 2.8224 MHz).
+                          Rates this DAC does not accept are automatically decoded to PCM.
+                        </span>
+                      </span>
+                      <Select<'dop' | 'pcm'>
+                        label="DSD Output"
+                        value={settings.data?.bitPerfectDsdDop !== false ? 'dop' : 'pcm'}
+                        options={[
+                          { value: 'dop', label: 'DAC Native (DoP) + PCM fallback' },
+                          { value: 'pcm', label: 'Always DSD → PCM' },
+                        ]}
+                        onChange={(value) =>
+                          set.mutate({ bitPerfectDsdDop: value === 'dop' }, { onSuccess: reloadForModeSwitch })
+                        }
+                      />
+                    </label>
+                  )}
+
                   <div className={settingsUi.controlRow}>
                     <span className={settingsUi.rowIcon} aria-hidden="true">
                       <RefreshCw size={18} />
@@ -257,6 +356,63 @@ export default function PlaybackSettingsPage() {
                       </button>
                     )}
                   </div>
+
+                  {exclusiveOn && probeDevice && (
+                    <div className={settingsUi.controlRow}>
+                      <span className={settingsUi.rowIcon} aria-hidden="true">
+                        <Gauge size={18} />
+                      </span>
+                      <span className={settingsUi.rowLabel}>
+                        <span className="block">DAC Exclusive Formats</span>
+                        <span className="mt-0.5 block type-caption-1 font-normal text-secondary">
+                          {formatsProbing
+                            ? `Probing ${probeDevice.name}…`
+                            : formats && formats.length
+                              ? summarizeFormats(formats)
+                              : `No exclusive PCM formats reported for ${probeDevice.name}`}
+                        </span>
+                        {!formatsProbing && formats && formats.length > 0 && (
+                          <span className="mt-0.5 block type-caption-1 font-normal text-secondary">
+                            Native DSD (DAC DoP):{' '}
+                            {nativeDsdRates(formats).length
+                              ? nativeDsdRates(formats).join(' · ')
+                              : 'not supported — DSD automatically decodes to PCM'}
+                          </span>
+                        )}
+                        <span className="mt-0.5 block type-caption-1 font-normal text-tertiary">
+                          {exclusiveState?.active
+                            ? [
+                                exclusiveState.isDsd
+                                  ? exclusiveState.isDop
+                                    ? 'DSD → DAC (DoP native)'
+                                    : 'DSD → PCM decode'
+                                  : null,
+                                `HW volume: ${
+                                  exclusiveState.volumeSupported
+                                    ? `supported (${Math.round(exclusiveState.volumePercent ?? 100)}%)`
+                                    : 'not exposed by driver'
+                                }`,
+                                `Underruns: ${exclusiveState.underruns ?? 0}`,
+                                `Gapless switches: ${exclusiveState.gaplessTransitions ?? 0}`,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')
+                            : 'DSF/DFF (DSD64–DSD1024) plays in DAC Native mode via DoP when the DAC accepts the carrier rate; otherwise it decodes to high-rate PCM. HW volume rides the DAC endpoint; gapless swaps matching local files without closing the stream.'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        className="cursor-pointer rounded-[6px] bg-quaternary px-2.5 py-1 type-caption-1 text-primary hover:brightness-125 disabled:opacity-50"
+                        disabled={formatsProbing}
+                        onClick={() => {
+                          setProbeNonce((n) => n + 1);
+                          void devices.refetch();
+                        }}
+                      >
+                        {formatsProbing ? 'Probing…' : 'Probe'}
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
             </section>

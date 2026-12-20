@@ -25,10 +25,10 @@ import { summary } from '@/addons/format';
 import type { ResolvedAddonStream } from '@/addons/resolve';
 import { useUpgrades } from '@/addons/upgrade';
 import { desktop, exclusiveDevicesKey, getCachedDesktopSettings, isBitPerfectEligibleDevice, type ExclusiveAudioState } from '@/desktop';
-import { getExclusiveFallbackReason } from '@/playback/exclusiveTransport';
+import { getExclusiveFallbackReason, clearExclusiveNext, queueExclusiveNext, setExclusiveHardwareVolume } from '@/playback/exclusiveTransport';
 import { toast } from '@/state/toast';
 import { equalPowerCrossfade } from '@/playback/equalPowerFade';
-import { hasLocalDownload } from '@/playback/downloadedStore';
+import { hasLocalDownload, resolveLocalDownload } from '@/playback/downloadedStore';
 import { useKaraoke } from '@/playback/karaoke/store';
 import { trackLog } from '@/playback/trackLog';
 import type { LoadedTrack, SourceMergeResult, StreamStats, TrackMeta, YouTubeEngine } from '@/playback/youtube/engine';
@@ -426,6 +426,7 @@ export function setSleepGain(gain: number): void {
 
 export function setStopAfterTrack(callback: (() => void) | null): void {
   stopAfterTrack = callback;
+  if (callback) forgetNativeGapless();
 }
 
 /** The sleep timer running out: playback pauses where it is. */
@@ -445,7 +446,17 @@ function applyVolumes() {
   const { volume, muted, status } = usePlayer.getState();
   const front = decks?.[active];
   if (front?.engine.isExclusiveActive()) {
-    // True bit-perfect pass-through: keep gain bypassed at 1.0; only hardware silence on Mute.
+    // True bit-perfect pass-through: the PCM stream keeps gain 1.0. Volume rides the DAC's
+    // hardware feature unit when the driver exposes it; otherwise Mute holds the hardware.
+    const exclusive = usePlayer.getState().exclusiveState;
+    if (exclusive?.volumeSupported) {
+      setExclusiveHardwareVolume((muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain) * 100);
+      if (exclusiveMuteHold) {
+        exclusiveMuteHold = false;
+        if (status === 'playing' && front.engine.isPaused()) void front.engine.playControl();
+      }
+      return;
+    }
     if (muted && status === 'playing' && !front.engine.isPaused()) {
       exclusiveMuteHold = true;
       front.engine.pauseControl();
@@ -1315,6 +1326,7 @@ async function startAt(
   const state = usePlayer.getState();
   let entry = state.queue[at];
   if (!entry) return;
+  forgetNativeGapless();
   restoredTrackActive = false;
   prefetching = null;
   prefetchedVideoId = null;
@@ -1459,6 +1471,154 @@ function afterTrackStarted() {
   void refillAutoplay();
   warmNextAddonSearch();
   scheduleNextPrefetch();
+  void armNativeGapless();
+}
+
+// ---- Bit-Perfect gapless: queue the next local file inside the native WASAPI stream ----
+
+interface NativeGaplessTrack {
+  videoId: string;
+  path: string;
+  index: number;
+  queue: QueueEntry[];
+}
+
+let nativeGapless: NativeGaplessTrack | null = null;
+let nativeGaplessArmed = false;
+let nativeGaplessToken = 0;
+let lastExclusiveTrackSeq: number | null = null;
+let lastExclusiveSessionActive = false;
+
+function forgetNativeGapless(): void {
+  nativeGaplessToken++;
+  nativeGapless = null;
+  if (nativeGaplessArmed) clearExclusiveNext();
+  nativeGaplessArmed = false;
+}
+
+/** Codec name for a local file, from its container extension. */
+function localFileCodec(path: string): string {
+  const name = path.split(/[\\/]/).pop() ?? path;
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : '';
+  switch (ext) {
+    case 'dsf':
+    case 'dff':
+      return 'DSD';
+    case 'm4a':
+    case 'alac':
+      return 'ALAC';
+    case 'ogg':
+    case 'oga':
+      return 'Vorbis';
+    case 'aif':
+    case 'aiff':
+      return 'AIFF';
+    default:
+      return ext ? ext.toUpperCase() : 'Local';
+  }
+}
+
+/**
+ * Hands the next downloaded track to the native engine so it can swap decoders inside the open
+ * WASAPI stream (no device close, no gap). Only downloaded/local files qualify; streams need a
+ * new HTTP session, so they keep the normal transition.
+ */
+async function armNativeGapless(): Promise<void> {
+  const token = ++nativeGaplessToken;
+  const front = decks?.[active];
+  const state = usePlayer.getState();
+  const { nowPlaying, status, index, queue } = state;
+  const currentVideoId = nowPlaying?.videoId;
+  const canGapless =
+    Boolean(front?.engine.isExclusiveActive()) &&
+    Boolean(nowPlaying) &&
+    (status === 'playing' || status === 'buffering') &&
+    !stopAfterTrack &&
+    !fade &&
+    !graph?.dj.mixing &&
+    !mixLoaded &&
+    !inParty();
+  if (!canGapless) {
+    forgetNativeGapless();
+    return;
+  }
+  const plan = planNext(true);
+  if (!plan) {
+    forgetNativeGapless();
+    return;
+  }
+  const entry = plan.kind === 'repeat-one' ? queue[index] : plan.queue[plan.index];
+  if (!entry || !hasLocalDownload(entry.track.videoId)) {
+    forgetNativeGapless();
+    return;
+  }
+  const local = await resolveLocalDownload(entry.track.videoId).catch(() => null);
+  if (token !== nativeGaplessToken) return;
+  if (!local?.path) {
+    forgetNativeGapless();
+    return;
+  }
+  const still = usePlayer.getState();
+  if (!decks?.[active]?.engine.isExclusiveActive() || still.nowPlaying?.videoId !== currentVideoId) return;
+  const track: NativeGaplessTrack = {
+    videoId: entry.track.videoId,
+    path: local.path,
+    index: plan.kind === 'repeat-one' ? index : plan.index,
+    queue: plan.kind === 'repeat-one' ? queue : plan.queue,
+  };
+  nativeGapless = track;
+  nativeGaplessArmed = true;
+  queueExclusiveNext(track.path, 0);
+}
+
+/**
+ * The native engine crossed into the queued file inside the same stream: move the queue and
+ * metadata along without reloading the track, so playback stays seamless.
+ */
+function applyNativeGaplessAdvance(snapshot: ExclusiveAudioState): boolean {
+  const track = nativeGapless;
+  nativeGapless = null;
+  nativeGaplessArmed = false;
+  if (!track || snapshot.currentPath !== track.path) return false;
+  const front = decks?.[active];
+  const entry = track.queue[track.index];
+  if (!front || !entry) return false;
+  front.engine.syncExclusiveSnapshot(snapshot);
+  restoredTrackActive = false;
+  lastExclusiveEndedKey = null;
+  const hint = hintOf(entry.track, entry.aliasVideoIds);
+  const codec = localFileCodec(track.path);
+  const sampleRateHz = snapshot.sourceSampleRateHz || snapshot.outputSampleRateHz || null;
+  const bitDepth = snapshot.sourceBitDepth || snapshot.outputBitDepth || null;
+  const nowPlaying: NowPlaying = {
+    ...hint,
+    durationSec: snapshot.durationSec || hint.durationSec,
+    streamInfo: `${codec} via Local Storage`,
+    stream: {
+      codec,
+      itag: null,
+      bitrateKbps: null,
+      sampleRateHz,
+      channels: snapshot.sourceChannels || null,
+      bitDepth,
+      mode: 'local',
+      client: 'Local Storage',
+    },
+    format: summary({ codec, kbps: null, sampleRateHz, bitDepth }),
+    loudnessDb: null,
+  };
+  usePlayer.setState({
+    queue: track.queue,
+    index: track.index,
+    nowPlaying,
+    status: snapshot.paused ? 'paused' : 'playing',
+    error: null,
+  });
+  updateMediaSession(nowPlaying);
+  followVideo();
+  updatePositionState();
+  afterTrackStarted();
+  return true;
 }
 
 /** Asks the addons about the next track ahead of time, so it starts without waiting on their search. */
@@ -2212,6 +2372,7 @@ function handleFrontEnded() {
 
 let exclusiveBound = false;
 let lastExclusiveEndedKey: string | null = null;
+let waitingForDeviceToast = false;
 
 function bindExclusiveEvents() {
   if (exclusiveBound || !desktop?.exclusiveAudio?.onStateChange) return;
@@ -2219,17 +2380,48 @@ function bindExclusiveEvents() {
   desktop.exclusiveAudio.onStateChange((st) => {
     usePlayer.setState({ exclusiveState: st });
     const front = decks?.[active] ?? null;
+    if (st.waitingForDevice) {
+      if (usePlayer.getState().status === 'playing') usePlayer.setState({ status: 'buffering' });
+      if (!waitingForDeviceToast) {
+        waitingForDeviceToast = true;
+        toast('External DAC disconnected — waiting for it to come back');
+      }
+      return;
+    }
+    if (waitingForDeviceToast) {
+      waitingForDeviceToast = false;
+      if (st.active) toast('External DAC reconnected — Bit-Perfect resumed');
+    }
+    if (st.active && !lastExclusiveSessionActive) {
+      lastExclusiveSessionActive = true;
+      const { volume, muted } = usePlayer.getState();
+      if (st.volumeSupported) {
+        setExclusiveHardwareVolume(muted ? 0 : Math.min(1, Math.max(0, volume)) * 100);
+      }
+    }
+    if (!st.active) lastExclusiveSessionActive = false;
     if (front?.engine.isExclusiveActive()) {
+      // A higher native track sequence means the decoder swapped to the queued file gaplessly.
+      const seq = typeof st.trackSeq === 'number' ? st.trackSeq : 0;
+      if (lastExclusiveTrackSeq === null || seq < lastExclusiveTrackSeq) {
+        lastExclusiveTrackSeq = seq;
+      } else if (seq > lastExclusiveTrackSeq) {
+        lastExclusiveTrackSeq = seq;
+        if (applyNativeGaplessAdvance(st)) return;
+      }
       front.engine.syncExclusiveSnapshot(st);
       if (st.deviceLost) {
         const atSec = front.engine.currentTimeSec();
         exclusiveMuteHold = false;
+        waitingForDeviceToast = false;
+        forgetNativeGapless();
         front.engine.clearExclusiveSession(true);
         toast('External DAC disconnected — switched to system output');
         void rebindAudioOutputMode(atSec);
         return;
       }
       if (st.ended) {
+        forgetNativeGapless();
         const key = `${usePlayer.getState().deck}:${usePlayer.getState().nowPlaying?.videoId ?? ''}`;
         if (lastExclusiveEndedKey !== key) {
           lastExclusiveEndedKey = key;
@@ -2242,6 +2434,7 @@ function bindExclusiveEvents() {
         if (st.error) {
           const atSec = front.engine.currentTimeSec();
           exclusiveMuteHold = false;
+          forgetNativeGapless();
           front.engine.clearExclusiveSession(false);
           trackLog.w(`WASAPI Exclusive stopped unexpectedly (${st.error}); switching to shared audio`);
           void rebindAudioOutputMode(atSec);
@@ -2251,7 +2444,9 @@ function bindExclusiveEvents() {
       lastExclusiveEndedKey = null;
       const nextStatus: PlayerStatus = st.paused && !exclusiveMuteHold ? 'paused' : 'playing';
       if (!holding && !prefetching && !front.engine.isLoading() && usePlayer.getState().status !== nextStatus) {
+        const wasPlaying = usePlayer.getState().status === 'playing';
         usePlayer.setState({ status: nextStatus });
+        if (nextStatus === 'playing' && !wasPlaying) void armNativeGapless();
       }
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = st.paused ? 'paused' : 'playing';
@@ -2302,6 +2497,10 @@ function bindExclusiveEvents() {
           }
           if (nextTargetId === lastKnownTargetDeviceId) return;
           lastKnownTargetDeviceId = nextTargetId;
+
+          // While the engine holds the session for a replugged DAC, let the hot-plug watcher resume
+          // it instead of rebinding to shared output on the intermediate unplug/plug events.
+          if (usePlayer.getState().exclusiveState?.waitingForDevice) return;
 
           const { status, nowPlaying } = usePlayer.getState();
           const front = decks?.[active];
@@ -2696,4 +2895,23 @@ usePlayer.subscribe((state, before) => {
   if (song === (before.nowPlaying?.videoId ?? null) || !useKaraoke.getState().on) return;
   if (karaokeSong === null) karaokeSong = song;
   else if (song !== null && song !== karaokeSong) useKaraoke.setState({ on: false });
+});
+
+// Keep the native gapless queue in step when the queue, shuffle or repeat changes mid-track.
+let nativeGaplessQueue: QueueEntry[] | null = null;
+let nativeGaplessRepeat = '';
+let nativeGaplessShuffle = false;
+usePlayer.subscribe((state) => {
+  if (
+    state.queue === nativeGaplessQueue &&
+    state.repeat === nativeGaplessRepeat &&
+    state.shuffle === nativeGaplessShuffle
+  ) {
+    return;
+  }
+  nativeGaplessQueue = state.queue;
+  nativeGaplessRepeat = state.repeat;
+  nativeGaplessShuffle = state.shuffle;
+  if (state.status !== 'playing' && state.status !== 'buffering') return;
+  void armNativeGapless();
 });

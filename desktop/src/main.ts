@@ -28,8 +28,12 @@ import {
   listExclusiveDevices,
   onExclusiveState,
   pauseExclusivePlayback,
+  probeExclusiveAudioFile,
+  probeExclusiveDeviceFormats,
   resumeExclusivePlayback,
   seekExclusivePlayback,
+  setExclusiveNext,
+  setExclusiveVolume,
   startExclusivePlayback,
   stopExclusivePlayback,
 } from './exclusiveAudio';
@@ -475,6 +479,9 @@ app.whenReady().then(async () => {
     ipcMain.handle('bitchord-exclusive:capabilities', (event) => (fromPage(event) ? getExclusiveCapabilities() : null));
     ipcMain.handle('bitchord-exclusive:devices', (event) => (fromPage(event) ? listExclusiveDevices() : []));
     ipcMain.handle('bitchord-exclusive:state', (event) => (fromPage(event) ? getExclusivePlaybackState() : null));
+    ipcMain.handle('bitchord-exclusive:probe-file', (event, filePath: unknown) =>
+      fromPage(event) && typeof filePath === 'string' ? probeExclusiveAudioFile(filePath) : null,
+    );
     ipcMain.handle('bitchord-exclusive:start', (event, options: unknown) => {
       if (!fromPage(event) || !options || typeof options !== 'object') return null;
       const opts = options as Record<string, unknown>;
@@ -487,6 +494,7 @@ app.whenReady().then(async () => {
         autoExternalOnly: true,
         startSec: typeof opts.startSec === 'number' ? opts.startSec : 0,
         paused: typeof opts.paused === 'boolean' ? opts.paused : false,
+        dsdDop: typeof opts.dsdDop === 'boolean' ? opts.dsdDop : desktopCfg.bitPerfectDsdDop !== false,
       });
     });
     ipcMain.handle('bitchord-exclusive:pause', (event) => {
@@ -498,6 +506,17 @@ app.whenReady().then(async () => {
     ipcMain.handle('bitchord-exclusive:seek', (event, sec: unknown) => {
       if (fromPage(event) && typeof sec === 'number') seekExclusivePlayback(sec);
     });
+    ipcMain.handle('bitchord-exclusive:set-next', (event, filePath: unknown, startSec: unknown) => {
+      if (fromPage(event) && typeof filePath === 'string') {
+        setExclusiveNext(filePath, typeof startSec === 'number' ? startSec : 0);
+      }
+    });
+    ipcMain.handle('bitchord-exclusive:volume', (event, percent: unknown) => {
+      if (fromPage(event) && typeof percent === 'number') setExclusiveVolume(percent);
+    });
+    ipcMain.handle('bitchord-exclusive:probe-device-formats', (event, deviceId: unknown) =>
+      fromPage(event) && typeof deviceId === 'string' ? probeExclusiveDeviceFormats(deviceId) : [],
+    );
     ipcMain.handle('bitchord-exclusive:stop', (event) => (fromPage(event) ? stopExclusivePlayback() : undefined));
   }
 

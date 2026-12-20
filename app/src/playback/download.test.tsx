@@ -612,7 +612,11 @@ describe('TrackMenu download UI lifecycle', () => {
     setDownloadSettings({ quality: 'lossless', downloadLyrics: true, downloadAnimatedArt: true });
     mockDownloadAnimatedSongArt.mockResolvedValue({ bytes: new Uint8Array([0, 0, 0, 12]), ext: 'mp4' });
     await downloadTrack(track);
-    expect(mockAddonStreamFor).toHaveBeenCalledWith(expect.any(Object), expect.any(AbortSignal), { forDownload: true, requireLossless: true });
+    expect(mockAddonStreamFor).toHaveBeenCalledWith(expect.any(Object), expect.any(AbortSignal), {
+      forDownload: true,
+      requireLossless: true,
+      qualityOverride: 'lossless',
+    });
     expect(mockDesktopSaveLyrics).toHaveBeenCalled();
     expect(mockDesktopSaveAnimatedArt).toHaveBeenCalledWith(
       'Rick Astley - Whenever You Need Somebody',
@@ -637,6 +641,35 @@ describe('TrackMenu download UI lifecycle', () => {
     expect(mockDownloadAnimatedSongArt).not.toHaveBeenCalled();
     expect(mockDesktopSaveAnimatedArt).not.toHaveBeenCalled();
     expect(useDownloads.getState().meta['vid-same-album-2']?.animatedArtExt).toBe('mp4');
+  });
+
+  it('downloads Hi-Res Lossless (24-bit) from addons when requested', async () => {
+    setDownloadSettings({ quality: 'hires', downloadLyrics: false, downloadAnimatedArt: false });
+    mockAddonStreamFor.mockResolvedValue({
+      url: 'https://cdn.example/artist/song-hires.flac',
+      transport: null,
+      format: { codec: 'flac', kbps: 2300, sampleRateHz: 96000, bitDepth: 24 },
+      durationSec: 213,
+      configId: 'addon-hires',
+      sourceName: 'HiRes Addon',
+      trackId: 'hires-1',
+      belowRequest: false,
+    });
+    const flacBytes = new Uint8Array([0x66, 0x4c, 0x61, 0x43, 0, 0, 0, 0]);
+    mockFetchBytes(flacBytes, 'audio/flac');
+
+    await downloadTrack(track);
+
+    expect(mockAddonStreamFor).toHaveBeenCalledWith(expect.any(Object), expect.any(AbortSignal), {
+      forDownload: true,
+      requireLossless: true,
+      qualityOverride: 'hires',
+    });
+    expect(mockFetchTrackAudio).not.toHaveBeenCalled();
+    expect(mockDesktopSave).toHaveBeenCalledWith('Rick Astley - Never Gonna Give You Up', 'flac', expect.any(Uint8Array));
+    const saved = useDownloads.getState().downloaded[track.videoId];
+    expect(saved).toContain('.flac');
+    expect(useDownloads.getState().meta[track.videoId]?.ext).toBe('flac');
   });
 
   it('renders DownloadsSettingsPage with Download Lyrics ON and Animated Song Art OFF by default', () => {

@@ -102,7 +102,7 @@ function openable(source: AddonConfig, trackId: string, answer: AddonStream, url
 }
 
 /** The stream for one of [source]'s own ids: `/stream`, else the search row's own URL (AddonSource.stream). */
-async function streamOf(source: AddonConfig, trackId: string, stereoOnly = false): Promise<ResolvedAddonStream | null> {
+async function streamOf(source: AddonConfig, trackId: string, stereoOnly = false, qualityOverride?: string | null): Promise<ResolvedAddonStream | null> {
   const name = addonName(source);
   const client = clientFor(source);
   const fromRow = () => {
@@ -113,7 +113,7 @@ async function streamOf(source: AddonConfig, trackId: string, stereoOnly = false
   };
   let answer: AddonStream;
   try {
-    answer = await client.stream(trackId, stereoOnly);
+    answer = await client.stream(trackId, stereoOnly, qualityOverride);
   } catch (error) {
     if (!(error instanceof AddonNotFound)) trackLog.w(`${name}: stream failed for ${trackId}: ${describe(error)}`);
     return fromRow();
@@ -177,7 +177,7 @@ async function matchAndStream(
   source: AddonConfig,
   target: MatchTarget,
   signal?: AbortSignal,
-  opts: { forDownload?: boolean; requireLossless?: boolean } = {},
+  opts: { forDownload?: boolean; requireLossless?: boolean; qualityOverride?: string | null } = {},
 ): Promise<ResolvedAddonStream | null> {
   const client = clientFor(source);
   const name = addonName(source);
@@ -211,7 +211,7 @@ async function matchAndStream(
     let floor: ResolvedAddonStream | null = null;
     for (const match of preferred(matches, target, strict ? Math.max(SAME_RECORDING_SEC, slack) : SAME_RECORDING_SEC).slice(0, STREAM_ATTEMPTS)) {
       if (signal?.aborted) return null;
-      const stream = await streamOf(source, match.id);
+      const stream = await streamOf(source, match.id, false, opts.qualityOverride);
       if (!stream) continue;
       if (opts.forDownload && stream.transport && !DOWNLOADABLE_SEGMENTED_CODECS.has(stream.format.codec ?? '')) continue;
       const served = stream.format;
@@ -243,7 +243,8 @@ export async function addonStreamFor(
     exclude = null,
     forDownload = false,
     requireLossless = false,
-  }: { exclude?: string | null; forDownload?: boolean; requireLossless?: boolean } = {},
+    qualityOverride = null,
+  }: { exclude?: string | null; forDownload?: boolean; requireLossless?: boolean; qualityOverride?: string | null } = {},
 ): Promise<ResolvedAddonStream | null> {
   await ensureAddonsLoaded();
   if (!useAddons.getState().playFromAddons || !target.title.trim() || target.isVideo) return null;
@@ -254,7 +255,7 @@ export async function addonStreamFor(
     sources = sources.filter((_, i) => allowed[i]);
   }
   if (!sources.length) return null;
-  const runs = sources.map((source) => matchAndStream(source, target, signal, { forDownload, requireLossless }).catch(() => null));
+  const runs = sources.map((source) => matchAndStream(source, target, signal, { forDownload, requireLossless, qualityOverride }).catch(() => null));
   const answers: (ResolvedAddonStream | null | undefined)[] = sources.map(() => undefined);
   return new Promise((resolve) => {
     const settle = () => {
@@ -278,7 +279,10 @@ export async function addonStreamFor(
 }
 
 /** The stream for an addon row the listener picked (a `src:` key), or null. */
-export async function streamForKey(key: string, opts: { fresh?: boolean; forDownload?: boolean } = {}): Promise<ResolvedAddonStream | null> {
+export async function streamForKey(
+  key: string,
+  opts: { fresh?: boolean; forDownload?: boolean; qualityOverride?: string | null } = {},
+): Promise<ResolvedAddonStream | null> {
   await ensureAddonsLoaded();
   const parsed = parseTrackKey(key);
   const source = parsed && addonById(parsed.configId);
@@ -287,7 +291,7 @@ export async function streamForKey(key: string, opts: { fresh?: boolean; forDown
   if (opts.fresh) clientFor(source).clearCompletedTrackCalls();
   // A stereo row picked by hand stays stereo: no Atmos hint to swap it for the immersive sibling.
   const row = rows.get(key);
-  return streamOf(source, parsed.trackId, !row?.isDolbyAtmos);
+  return streamOf(source, parsed.trackId, !row?.isDolbyAtmos, opts.qualityOverride);
 }
 
 /** Rows for the Addons search: every enabled addon at once, each addon's rows in its own order. */
