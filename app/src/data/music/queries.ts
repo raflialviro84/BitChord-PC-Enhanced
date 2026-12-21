@@ -13,6 +13,7 @@ import { useYtAuth, ytAuthSnapshot } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
 import {
   addToPlaylist,
+  deletePlaylist,
   fetchAlbum,
   fetchArtist,
   fetchBrowse,
@@ -26,6 +27,8 @@ import {
   fetchPlaylistOptions,
   fetchSearch,
   fetchSuggestions,
+  movePlaylistItem,
+  renamePlaylist,
   setListSaved,
   setTrackLiked,
   setTrackDisliked,
@@ -337,6 +340,67 @@ export function useAddToPlaylist() {
     onSettled: (_data, _error, { playlistId }) => {
       void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', playlistId] });
       void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', `VL${playlistId.replace(/^VL/, '')}`] });
+    },
+  });
+}
+
+/** Rename a user-owned playlist and refresh cached headers & sidebar list. */
+export function useRenamePlaylist() {
+  return useMutation({
+    mutationFn: ({ playlistId, title }: { playlistId: string; title: string }) => renamePlaylist(playlistId, title),
+    onMutate: ({ playlistId, title }) => {
+      const bare = playlistId.replace(/^VL/, '');
+      for (const key of [bare, `VL${bare}`]) {
+        queryClient.setQueryData<InfiniteData<PlaylistChunk>>(['music', 'playlist', key], (data) =>
+          data
+            ? {
+                ...data,
+                pages: data.pages.map((chunk) =>
+                  chunk.header ? { ...chunk, header: { ...chunk.header, title } } : chunk,
+                ),
+              }
+            : data,
+        );
+      }
+    },
+    onSettled: (_data, _error, { playlistId }) => {
+      const bare = playlistId.replace(/^VL/, '');
+      void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', bare] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', `VL${bare}`] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
+    },
+  });
+}
+
+/** Delete a user-owned playlist and refresh library/sidebar lists. */
+export function useDeletePlaylist() {
+  return useMutation({
+    mutationFn: ({ playlistId }: { playlistId: string }) => deletePlaylist(playlistId),
+    onSettled: (_data, _error, { playlistId }) => {
+      const bare = playlistId.replace(/^VL/, '');
+      queryClient.removeQueries({ queryKey: ['music', 'playlist', bare] });
+      queryClient.removeQueries({ queryKey: ['music', 'playlist', `VL${bare}`] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
+    },
+  });
+}
+
+/** Move a playlist entry before another entry (or to the end when omitted). */
+export function useMovePlaylistItem() {
+  return useMutation({
+    mutationFn: ({
+      playlistId,
+      setVideoId,
+      successorSetVideoId,
+    }: {
+      playlistId: string;
+      setVideoId: string;
+      successorSetVideoId?: string | null;
+    }) => movePlaylistItem(playlistId, setVideoId, successorSetVideoId),
+    onSettled: (_data, _error, { playlistId }) => {
+      const bare = playlistId.replace(/^VL/, '');
+      void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', bare] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', `VL${bare}`] });
     },
   });
 }

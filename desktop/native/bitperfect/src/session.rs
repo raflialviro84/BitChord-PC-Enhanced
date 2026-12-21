@@ -410,6 +410,8 @@ impl ExclusiveSession {
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
+        // Never carry a stale volume override across separate tracks/sessions.
+        *self.shared.volume_desired.lock().unwrap() = None;
         let mut meta = self.shared.meta_mu.lock().unwrap();
         meta.active = false;
     }

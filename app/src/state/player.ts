@@ -91,6 +91,8 @@ interface Settings {
   preferMusicOnly: boolean;
   /** Sync the last played song across Desktop and Mobile signed in with the same YouTube account. */
   syncSong: boolean;
+  /** Balance loudness across tracks (attenuate loud tracks toward -14 LUFS). */
+  normalizeVolume: boolean;
 }
 
 interface PlayerState extends Settings {
@@ -153,6 +155,7 @@ interface PlayerState extends Settings {
   setShowNerdStats: (on: boolean) => void;
   setPreferMusicOnly: (on: boolean) => void;
   setSyncSong: (on: boolean) => void;
+  setNormalizeVolume: (on: boolean) => void;
 }
 
 // ---- Settings, kept across visits ---------------------------------------------------
@@ -162,7 +165,7 @@ const DEFAULT_SETTINGS: Settings = {
   shuffle: false,
   repeat: 'off',
   autoplay: true,
-  volume: 1,
+  volume: 0.5,
   muted: false,
   crossfadeSec: 0,
   automix: false,
@@ -170,22 +173,54 @@ const DEFAULT_SETTINGS: Settings = {
   showNerdStats: false,
   preferMusicOnly: false,
   syncSong: true,
+  normalizeVolume: true,
 };
 
 function loadSettings(): Settings {
   try {
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Partial<Settings>) };
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Partial<Settings>;
+    const merged = { ...DEFAULT_SETTINGS, ...saved };
+    // Migrate untouched legacy 100% default down to a safe 50% once.
+    if (saved.normalizeVolume === undefined && saved.volume === 1) {
+      merged.volume = DEFAULT_SETTINGS.volume;
+    }
+    return merged;
   } catch {
     return DEFAULT_SETTINGS;
   }
 }
 
 function saveSettings(state: Settings) {
-  const { shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats, preferMusicOnly, syncSong } =
-    state;
+  const {
+    shuffle,
+    repeat,
+    autoplay,
+    volume,
+    muted,
+    crossfadeSec,
+    automix,
+    automixBars,
+    showNerdStats,
+    preferMusicOnly,
+    syncSong,
+    normalizeVolume,
+  } = state;
   localStorage.setItem(
     SETTINGS_KEY,
-    JSON.stringify({ shuffle, repeat, autoplay, volume, muted, crossfadeSec, automix, automixBars, showNerdStats, preferMusicOnly, syncSong }),
+    JSON.stringify({
+      shuffle,
+      repeat,
+      autoplay,
+      volume,
+      muted,
+      crossfadeSec,
+      automix,
+      automixBars,
+      showNerdStats,
+      preferMusicOnly,
+      syncSong,
+      normalizeVolume,
+    }),
   );
 }
 
@@ -442,15 +477,33 @@ export function pauseForSleep(): void {
 /** Bit-Perfect has no gain to turn down: Mute holds the hardware while the player still reads as playing. */
 let exclusiveMuteHold = false;
 
+/**
+ * Computes linear playback gain (0..1) for loudness normalization toward -14 LUFS.
+ * YouTube's `loudnessDb` is relative to -14 LUFS (positive = louder than target).
+ * Un-metered tracks (e.g. lossless addons/local files) receive -5 dB headroom so
+ * they sit at a comfortable level alongside normalized streams without clipping.
+ */
+export function computeNormalizationGain(
+  loudnessDb: number | null | undefined,
+  normalizeVolume: boolean,
+): number {
+  if (!normalizeVolume) return 1;
+  if (loudnessDb != null && Number.isFinite(loudnessDb)) {
+    return Math.min(1, Math.max(0.1, Math.pow(10, -loudnessDb / 20)));
+  }
+  return Math.pow(10, -5 / 20);
+}
+
 function applyVolumes() {
-  const { volume, muted, status } = usePlayer.getState();
+  const { volume, muted, status, normalizeVolume, nowPlaying } = usePlayer.getState();
+  const normGain = computeNormalizationGain(nowPlaying?.loudnessDb, normalizeVolume);
   const front = decks?.[active];
   if (front?.engine.isExclusiveActive()) {
     // True bit-perfect pass-through: the PCM stream keeps gain 1.0. Volume rides the DAC's
     // hardware feature unit when the driver exposes it; otherwise Mute holds the hardware.
     const exclusive = usePlayer.getState().exclusiveState;
     if (exclusive?.volumeSupported) {
-      setExclusiveHardwareVolume((muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain) * 100);
+      setExclusiveHardwareVolume((muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain * normGain) * 100);
       if (exclusiveMuteHold) {
         exclusiveMuteHold = false;
         if (status === 'playing' && front.engine.isPaused()) void front.engine.playControl();
@@ -467,7 +520,7 @@ function applyVolumes() {
     return;
   }
   exclusiveMuteHold = false;
-  const level = (muted ? 0 : Math.min(1, Math.max(0, volume))) * sleepGain;
+  const level = (muted ? 0 : Math.min(1, Math.max(0, volume))) * sleepGain * normGain;
   if (graph) {
     // Routed through Web Audio: the elements stay at 1 and the graph carries volume and the fade.
     const now = graph.ctx.currentTime;
@@ -1264,6 +1317,12 @@ export const usePlayer = create<PlayerState>()((set, get) => ({
 
   setSyncSong(syncSong) {
     set({ syncSong });
+    saveSettings(get());
+  },
+
+  setNormalizeVolume(normalizeVolume) {
+    set({ normalizeVolume });
+    applyVolumes();
     saveSettings(get());
   },
 
@@ -2325,6 +2384,7 @@ function applyTrack(track: LoadedTrack, from?: Track, aliasVideoIds?: string[]) 
     loudnessDb: track.loudnessDb,
   };
   usePlayer.setState({ nowPlaying, error: null });
+  applyVolumes();
   updateMediaSession(nowPlaying);
   followVideo();
 }
@@ -2372,6 +2432,7 @@ function handleFrontEnded() {
 
 let exclusiveBound = false;
 let lastExclusiveEndedKey: string | null = null;
+let lastExclusivePath: string | null = null;
 let waitingForDeviceToast = false;
 
 function bindExclusiveEvents() {
@@ -2392,14 +2453,31 @@ function bindExclusiveEvents() {
       waitingForDeviceToast = false;
       if (st.active) toast('External DAC reconnected — Bit-Perfect resumed');
     }
-    if (st.active && !lastExclusiveSessionActive) {
+    if (st.active && (!lastExclusiveSessionActive || (st.currentPath ?? null) !== lastExclusivePath)) {
+      const firstOpen = !lastExclusiveSessionActive;
       lastExclusiveSessionActive = true;
+      lastExclusivePath = st.currentPath ?? null;
       const { volume, muted } = usePlayer.getState();
       if (st.volumeSupported) {
-        setExclusiveHardwareVolume(muted ? 0 : Math.min(1, Math.max(0, volume)) * 100);
+        const userPct = Math.min(100, Math.max(0, volume * 100));
+        const dacPct =
+          typeof st.volumePercent === 'number' && Number.isFinite(st.volumePercent)
+            ? Math.min(100, Math.max(0, st.volumePercent))
+            : 100;
+        // Never spike the DAC hardware volume upward when opening a session:
+        // if the DAC is already quieter than BitChord's slider, sync down to it;
+        // otherwise push BitChord's (potentially normalized/lower) volume down to the DAC.
+        if (firstOpen && !muted && dacPct < userPct) {
+          usePlayer.setState({ volume: Math.round(dacPct) / 100 });
+          saveSettings(usePlayer.getState());
+        }
+        applyVolumes();
       }
     }
-    if (!st.active) lastExclusiveSessionActive = false;
+    if (!st.active) {
+      lastExclusiveSessionActive = false;
+      lastExclusivePath = null;
+    }
     if (front?.engine.isExclusiveActive()) {
       // A higher native track sequence means the decoder swapped to the queued file gaplessly.
       const seq = typeof st.trackSeq === 'number' ? st.trackSeq : 0;

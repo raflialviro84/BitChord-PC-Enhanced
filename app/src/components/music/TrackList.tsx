@@ -1,8 +1,10 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { ArrowDown, ArrowUp, Check } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { PauseIcon, PlayIcon } from '@/components/icons/Transport';
 import type { ArtistRef, Track } from '@/data/music/types';
+import { useDownloads } from '@/playback/download';
 import { usePlayer } from '@/state/player';
 import { Artwork } from './Artwork';
 import { ExplicitBadge } from './ExplicitBadge';
@@ -31,6 +33,10 @@ interface TrackListProps {
   source?: ListContext['source'];
   /** Optional override when playing a filtered subset while queueing from the full list. */
   onPlayTrack?: (track: Track, index: number) => void;
+  /** When true, displays move up / move down reorder controls on each row. */
+  reorderMode?: boolean;
+  /** Called when a user clicks move up or move down in reorder mode. */
+  onMoveTrack?: (fromIndex: number, toIndex: number) => void;
 }
 
 /* Track lists (report §3 album rows, §14 playlist rows). */
@@ -92,13 +98,27 @@ interface RowProps {
   track: Track;
   variant: Variant;
   position: number;
+  totalCount: number;
   fallbackArtwork: string | null | undefined;
   fallbackArtists?: ArtistRef[];
   source?: ListContext['source'];
   onPlayRow: () => void;
+  reorderMode?: boolean;
+  onMoveTrack?: (fromIndex: number, toIndex: number) => void;
 }
 
-function Row({ track, variant, position, fallbackArtwork, fallbackArtists, source, onPlayRow }: RowProps) {
+function Row({
+  track,
+  variant,
+  position,
+  totalCount,
+  fallbackArtwork,
+  fallbackArtists,
+  source,
+  onPlayRow,
+  reorderMode,
+  onMoveTrack,
+}: RowProps) {
   const current = usePlayer((s) =>
     isTrackRowCurrent(s.nowPlaying, s.nowPlaying ? (s.queue[s.index]?.source ?? null) : null, track, {
       source,
@@ -107,8 +127,10 @@ function Row({ track, variant, position, fallbackArtwork, fallbackArtists, sourc
   );
   const playing = usePlayer((s) => current && (s.status === 'playing' || s.status === 'buffering'));
   const togglePlay = usePlayer((s) => s.togglePlay);
+  const isDownloaded = useDownloads((s) => track.videoId in s.downloaded);
   const unavailable = track.unavailable;
-  const onPlay = () => (unavailable ? undefined : current ? togglePlay() : onPlayRow());
+  const onPlay = () => (unavailable || reorderMode ? undefined : current ? togglePlay() : onPlayRow());
+  const index = position - 1;
 
   return (
     <div
@@ -188,16 +210,54 @@ function Row({ track, variant, position, fallbackArtwork, fallbackArtists, sourc
         </>
       )}
       <div className={`${cell} ${time[variant]} ${dimmed}`}>
-        {/* The ⋯ button (TrackMenu) takes the time's place on hover, as Apple's rows do. */}
-        <span className={unavailable ? undefined : 'group-focus-within/row:invisible group-hover/row:invisible group-has-[[data-open]]/row:invisible'}>
-          {unavailable === 'missing' ? 'Not found' : formatDuration(track.durationSec)}
-        </span>
-        {!unavailable && (
-          <TrackMenu
-            track={prepareTrack(track, { fallbackArtwork, fallbackArtists, source })}
-            source={source}
-            className="absolute end-2.5 hidden size-7 place-items-center rounded-full text-key group-focus-within/row:grid group-hover/row:grid hover:bg-quinary data-open:grid"
-          />
+        {reorderMode && onMoveTrack ? (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className="grid size-7 place-items-center rounded-full text-secondary hover:bg-quinary hover:text-primary disabled:opacity-30"
+              aria-label={`Move ${track.title} up`}
+              disabled={index === 0}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveTrack(index, index - 1);
+              }}
+            >
+              <ArrowUp size={15} strokeWidth={2.2} />
+            </button>
+            <button
+              type="button"
+              className="grid size-7 place-items-center rounded-full text-secondary hover:bg-quinary hover:text-primary disabled:opacity-30"
+              aria-label={`Move ${track.title} down`}
+              disabled={index >= totalCount - 1}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveTrack(index, index + 1);
+              }}
+            >
+              <ArrowDown size={15} strokeWidth={2.2} />
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* The ⋯ button (TrackMenu) takes the time's place on hover, as Apple's rows do. */}
+            <span
+              className={`inline-flex items-center gap-1.5 ${
+                unavailable ? '' : 'group-focus-within/row:invisible group-hover/row:invisible group-has-[[data-open]]/row:invisible'
+              }`}
+            >
+              {isDownloaded && (
+                <Check size={13} strokeWidth={2.5} className="shrink-0 text-key" aria-label="Downloaded" />
+              )}
+              <span>{unavailable === 'missing' ? 'Not found' : formatDuration(track.durationSec)}</span>
+            </span>
+            {!unavailable && (
+              <TrackMenu
+                track={prepareTrack(track, { fallbackArtwork, fallbackArtists, source })}
+                source={source}
+                className="absolute end-2.5 hidden size-7 place-items-center rounded-full text-key group-focus-within/row:grid group-hover/row:grid hover:bg-quinary data-open:grid"
+              />
+            )}
+          </>
         )}
       </div>
     </div>
@@ -220,7 +280,17 @@ function Header() {
  * hover fill, the number (or artwork) turning into a play button. Long lists
  * are virtualized against the page's scroll container (prompt §3).
  */
-export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, onNearEnd, source, onPlayTrack }: TrackListProps) {
+export function TrackList({
+  tracks,
+  variant,
+  fallbackArtwork,
+  fallbackArtists,
+  onNearEnd,
+  source,
+  onPlayTrack,
+  reorderMode,
+  onMoveTrack,
+}: TrackListProps) {
   const playRow = (i: number) => {
     const track = tracks[i]!;
     if (onPlayTrack) return onPlayTrack(track, i);
@@ -272,10 +342,13 @@ export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, o
                   track={tracks[item.index]!}
                   variant={variant}
                   position={item.index + 1}
+                  totalCount={tracks.length}
                   fallbackArtwork={fallbackArtwork}
                   fallbackArtists={fallbackArtists}
                   source={source}
                   onPlayRow={() => playRow(item.index)}
+                  reorderMode={reorderMode}
+                  onMoveTrack={onMoveTrack}
                 />
               </div>
             ))}
@@ -287,10 +360,13 @@ export function TrackList({ tracks, variant, fallbackArtwork, fallbackArtists, o
               track={track}
               variant={variant}
               position={i + 1}
+              totalCount={tracks.length}
               fallbackArtwork={fallbackArtwork}
               fallbackArtists={fallbackArtists}
               source={source}
               onPlayRow={() => playRow(i)}
+              reorderMode={reorderMode}
+              onMoveTrack={onMoveTrack}
             />
           ))
         )}

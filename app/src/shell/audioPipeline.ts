@@ -237,7 +237,9 @@ export function buildAudioPipeline(input: AudioPipelineInput): AudioPipelineMode
   const gainValue = ext
     ? muted
       ? 'Muted (Hardware Silence)'
-      : 'Bypassed (Unity 100%)'
+      : ext.volumeSupported
+        ? `${Math.round(Math.min(1, Math.max(0, volume)) * 100)}% (DAC Hardware)`
+        : 'Bypassed (Unity 100%)'
     : muted
       ? 'Muted (0%)'
       : `${Math.round(Math.min(1, Math.max(0, volume)) * 100)}%`;

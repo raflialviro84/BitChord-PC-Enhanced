@@ -1,4 +1,4 @@
-import { AudioLines, AudioWaveform, Gauge, ListMusic, MonitorSmartphone, RefreshCw, Speaker } from 'lucide-react';
+import { AudioLines, AudioWaveform, Gauge, ListMusic, MonitorSmartphone, RefreshCw, Speaker, Volume2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { PageHeader } from '@/components/PageHeader';
 import { Select } from '@/components/Select';
@@ -71,7 +71,8 @@ export default function PlaybackSettingsPage() {
   const automixBars = usePlayer((s) => s.automixBars);
   const showNerdStats = usePlayer((s) => s.showNerdStats);
   const syncSong = usePlayer((s) => s.syncSong);
-  const { setAutoplay, setCrossfade, setAutomixBars, setShowNerdStats, setSyncSong } = usePlayer.getState();
+  const normalizeVolume = usePlayer((s) => s.normalizeVolume);
+  const { setAutoplay, setCrossfade, setAutomixBars, setShowNerdStats, setSyncSong, setNormalizeVolume } = usePlayer.getState();
   const automixWarning = useTurnOnAutomix();
 
   const settings = useDesktopSettings();
@@ -198,6 +199,13 @@ export default function PlaybackSettingsPage() {
             icon={<ListMusic size={18} />}
             checked={autoplay}
             onChange={setAutoplay}
+          />
+          <Toggle
+            label="Normalize volume"
+            detail="Balance loudness across songs toward -14 LUFS so loud tracks don’t blast suddenly."
+            icon={<Volume2 size={18} />}
+            checked={normalizeVolume}
+            onChange={setNormalizeVolume}
           />
           <label
             className={`${settingsUi.controlRow} ${mixingHeld ? 'cursor-not-allowed opacity-50 hover:bg-transparent' : ''}`}

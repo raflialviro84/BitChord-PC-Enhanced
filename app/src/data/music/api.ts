@@ -270,6 +270,47 @@ export async function removeFromPlaylist(playlistId: string, videoId: string, se
   });
 }
 
+/** Renames an editable playlist via InnerTube `/browse/edit_playlist`. */
+export async function renamePlaylist(playlistId: string, title: string): Promise<void> {
+  const yt = await getSignedInnertube();
+  await yt.actions.execute('/browse/edit_playlist', {
+    playlistId: playlistId.replace(/^VL/, ''),
+    actions: [{ action: 'ACTION_SET_PLAYLIST_NAME', playlistName: title }],
+    client: 'YTMUSIC',
+  });
+}
+
+/** Deletes a user-owned playlist via InnerTube `/playlist/delete`. */
+export async function deletePlaylist(playlistId: string): Promise<void> {
+  const yt = await getSignedInnertube();
+  await yt.actions.execute('/playlist/delete', {
+    playlistId: playlistId.replace(/^VL/, ''),
+    client: 'YTMUSIC',
+  });
+}
+
+/**
+ * Moves a playlist item before `successorSetVideoId` (or to the end when omitted)
+ * via InnerTube `/browse/edit_playlist` `ACTION_MOVE_VIDEO_BEFORE`.
+ */
+export async function movePlaylistItem(
+  playlistId: string,
+  setVideoId: string,
+  successorSetVideoId?: string | null,
+): Promise<void> {
+  const yt = await getSignedInnertube();
+  const action: Record<string, string> = {
+    action: 'ACTION_MOVE_VIDEO_BEFORE',
+    setVideoId,
+  };
+  if (successorSetVideoId) action.movedSetVideoIdSuccessor = successorSetVideoId;
+  await yt.actions.execute('/browse/edit_playlist', {
+    playlistId: playlistId.replace(/^VL/, ''),
+    actions: [action],
+    client: 'YTMUSIC',
+  });
+}
+
 /** Removes a row from the account's listening history (its menu's feedback token). */
 export async function removeFromHistory(feedbackToken: string): Promise<void> {
   const yt = await getSignedInnertube();

@@ -1,4 +1,4 @@
-import { ArrowUpRight, CircleArrowDown, ListMusic, Settings } from 'lucide-react';
+import { ArrowUpRight, CircleArrowDown, ListMusic, Pin, Settings } from 'lucide-react';
 import type { CSSProperties, MouseEvent } from 'react';
 import { MdOutlineExtension } from 'react-icons/md';
 import { useLocation, useNavigate } from 'react-router';
@@ -27,6 +27,7 @@ import { useLibraryPlaylists, useSignedIn } from '@/data/music/queries';
 import { useSpotifyPlaylists } from '@/data/spotify/queries';
 import { useExtensionUpdate } from '@/extension/useExtensionUpdate';
 import { useSpotifySignedIn } from '@/extension/useSpotifyAuth';
+import { normalizePlaylistId, usePlaylistPrefs } from '@/state/pinnedPlaylists';
 import { usePlayer } from '@/state/player';
 import { useUi } from '@/state/ui';
 import { AccountButton } from './AccountButton';
@@ -138,8 +139,19 @@ function NavList({ items, onNavigate }: { items: NavItem[]; onNavigate: () => vo
 /** Library and Playlists (report §1), once YouTube requests are made as the user. */
 function LibraryNav({ onNavigate }: { onNavigate: () => void }) {
   const playlists = useLibraryPlaylists();
+  const pinnedIds = usePlaylistPrefs((s) => s.pinnedIds);
   const activeSource = usePlayer((s) => (s.nowPlaying ? (s.queue[s.index]?.source ?? null) : null));
   const playing = usePlayer((s) => s.status === 'playing' || s.status === 'buffering');
+  const orderedPlaylists = playlists.data
+    ? [...playlists.data].sort((a, b) => {
+        const ai = pinnedIds.indexOf(normalizePlaylistId(a.id));
+        const bi = pinnedIds.indexOf(normalizePlaylistId(b.id));
+        if (ai !== -1 && bi !== -1) return ai - bi;
+        if (ai !== -1) return -1;
+        if (bi !== -1) return 1;
+        return 0;
+      })
+    : undefined;
   return (
     <>
       <h2 className={sectionHeader}>Library</h2>
@@ -152,8 +164,9 @@ function LibraryNav({ onNavigate }: { onNavigate: () => void }) {
             <span className={navLabel}>{LIBRARY_SECTIONS.playlists.title}</span>
           </SectionNavLink>
         </li>
-        {playlists.data?.map((playlist) => {
+        {orderedPlaylists?.map((playlist) => {
           const isCurrent = isQueueSourceCurrent(activeSource, 'playlist', playlist.id);
+          const isPinned = pinnedIds.includes(normalizePlaylistId(playlist.id));
           return (
             <li key={playlist.id}>
               <SectionNavLink to={hrefFor(playlist) ?? '/library/playlists'} className={item} onNavigate={onNavigate}>
@@ -161,6 +174,9 @@ function LibraryNav({ onNavigate }: { onNavigate: () => void }) {
                   <ListMusic size={17} strokeWidth={1.8} />
                 </span>
                 <span className={navLabel}>{playlist.title}</span>
+                {isPinned && !isCurrent && (
+                  <Pin size={12} strokeWidth={2.2} className="ml-auto shrink-0 text-tertiary" aria-label="Pinned" />
+                )}
                 {isCurrent && (
                   <PlayingIndicator
                     playing={playing}

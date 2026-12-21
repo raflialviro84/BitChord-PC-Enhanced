@@ -78,9 +78,11 @@ export function VolumeControl({ open, onOpen, className, iconSize = 20 }: Volume
   const volume = usePlayer((s) => s.volume);
   const muted = usePlayer((s) => s.muted);
   const exclusiveActive = usePlayer((s) => Boolean(s.exclusiveState?.active));
+  const exclusiveVolumeSupported = usePlayer((s) => Boolean(s.exclusiveState?.volumeSupported));
+  const hardwareVolumeLocked = exclusiveActive && !exclusiveVolumeSupported;
   const setVolume = usePlayer((s) => s.setVolume);
   const toggleMute = usePlayer((s) => s.toggleMute);
-  const level = muted ? 0 : exclusiveActive ? 1 : volume;
+  const level = muted ? 0 : hardwareVolumeLocked ? 1 : volume;
   const wheelRef = useVolumeWheel(onOpen);
   const [dragging, setDragging] = useState(false);
 
@@ -108,21 +110,25 @@ export function VolumeControl({ open, onOpen, className, iconSize = 20 }: Volume
           />
         </div>
         <input
-          className={`absolute inset-0 size-full opacity-0 ${exclusiveActive ? 'cursor-not-allowed' : 'cursor-pointer'}`}
+          className={`absolute inset-0 size-full opacity-0 ${hardwareVolumeLocked ? 'cursor-not-allowed' : 'cursor-pointer'}`}
           type="range"
           min={0}
           max={1}
           step={0.01}
           value={level}
-          disabled={exclusiveActive}
-          title={exclusiveActive ? 'WASAPI Exclusive pass-through: adjust volume on your external DAC or speaker' : undefined}
+          disabled={hardwareVolumeLocked}
+          title={
+            hardwareVolumeLocked
+              ? 'WASAPI Exclusive pass-through: this DAC has no hardware volume control, adjust volume on your DAC or amp'
+              : undefined
+          }
           aria-label="Volume"
           tabIndex={open ? 0 : -1}
           onPointerDown={() => {
-            if (!exclusiveActive) setDragging(true);
+            if (!hardwareVolumeLocked) setDragging(true);
           }}
           onChange={(e) => {
-            if (!exclusiveActive) setVolume(Number(e.currentTarget.value));
+            if (!hardwareVolumeLocked) setVolume(Number(e.currentTarget.value));
           }}
         />
       </div>

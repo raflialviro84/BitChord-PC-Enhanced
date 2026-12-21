@@ -282,3 +282,49 @@ export function DownloadProgressRing({
     </svg>
   );
 }
+
+/** SF pin */
+export const PinIcon = strokeIcon('0 0 24 24', () => (
+  <>
+    <path d="M9 4.25h6l-1.2 5.2 2.95 2.8v1.5H7.25v-1.5l2.95-2.8z" />
+    <path d="M12 13.75v6" />
+  </>
+));
+
+/** SF pin.slash */
+export const UnpinIcon = strokeIcon('0 0 24 24', () => (
+  <>
+    <path d="M9 4.25h6l-1.05 4.55" />
+    <path d="M16.75 13.75H7.25v-1.5l2.95-2.8-.4-1.75" />
+    <path d="M12 13.75v6" />
+    <path d="M4.5 4.5 19.5 19.5" />
+  </>
+));
+
+/** SF pencil */
+export const RenameIcon = strokeIcon('0 0 24 24', () => (
+  <>
+    <path d="M4.75 19.25h3.5L18.6 8.9a2.1 2.1 0 0 0-3-3L5.25 16.25z" />
+    <path d="m13.5 7.5 3 3" />
+  </>
+));
+
+/** SF arrow.up.arrow.down */
+export const ReorderIcon = strokeIcon('0 0 24 24', () => (
+  <>
+    <path d="M8 5.25v13.5" />
+    <path d="m4.75 8.5 3.25-3.25L11.25 8.5" />
+    <path d="M16 18.75V5.25" />
+    <path d="m12.75 15.5 3.25 3.25 3.25-3.25" />
+  </>
+));
+
+/** SF trash */
+export const TrashIcon = strokeIcon('0 0 24 24', () => (
+  <>
+    <path d="M4.75 7h14.5" />
+    <path d="M9.5 7V5a1.25 1.25 0 0 1 1.25-1.25h2.5A1.25 1.25 0 0 1 14.5 5v2" />
+    <path d="m6.75 7 .9 11.35A1.8 1.8 0 0 0 9.45 20h5.1a1.8 1.8 0 0 0 1.8-1.65L17.25 7" />
+    <path d="M10.25 11v5.25M13.75 11v5.25" />
+  </>
+));
