@@ -1,7 +1,7 @@
 // First: the `browser` global the extension's lib code expects.
 import { chromeUserAgent, EXTENSION_ORIGIN, extensionStorage, setTabsHost } from './browserShim';
 
-import { app, BrowserWindow, ipcMain, net, protocol, session } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, net, protocol, session } from 'electron';
 import { existsSync, statSync } from 'node:fs';
 import { join, normalize, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -38,7 +38,6 @@ import {
   stopExclusivePlayback,
 } from './exclusiveAudio';
 import { serveConnect } from './connect/ipc';
-import { serveUpdates } from './updates';
 
 
 /**
@@ -305,6 +304,8 @@ function createMainWindow(): void {
   mainWindow.on('leave-full-screen', broadcastWindowState);
   mainWindow.on('maximize', broadcastWindowState);
   mainWindow.on('unmaximize', broadcastWindowState);
+  mainWindow.on('focus', syncVolumeKeyIntercept);
+  mainWindow.on('blur', syncVolumeKeyIntercept);
 
   // Sign-ins open in the app's own browser; every other link in the system's.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -328,6 +329,7 @@ function createMainWindow(): void {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    releaseVolumeKeyIntercept();
     discord.allPagesClosed();
     // Sign-in windows don't outlive the player (macOS keeps the app itself running).
     for (const { id } of browserWindows()) closeBrowserWindow(id);
@@ -335,6 +337,58 @@ function createMainWindow(): void {
 
   void mainWindow.loadURL(`${PAGE_ORIGIN}/`);
   if (DEV) mainWindow.webContents.openDevTools({ mode: 'detach' });
+}
+
+// Windows keyboard volume keys (VK_VOLUME_UP/DOWN/MUTE) bypass the OS shell mixer while
+// BitChord is focused or actively playing Bit-Perfect audio, routing directly to BitChord's
+// hardware volume control so DAC volume stays strictly in sync with the UI slider across tracks.
+const VOLUME_KEY_BINDINGS = [
+  ['VolumeUp', 'volumeUp'],
+  ['VolumeDown', 'volumeDown'],
+  ['VolumeMute', 'toggleMute'],
+] as const;
+
+let exclusiveAudioPlaying = false;
+let volumeKeysIntercepted = false;
+
+function sendVolumeKeyAction(action: 'volumeUp' | 'volumeDown' | 'toggleMute'): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('bitchord-playback:tray-action', action);
+}
+
+function releaseVolumeKeyIntercept(): void {
+  if (!volumeKeysIntercepted) return;
+  volumeKeysIntercepted = false;
+  if (!app.isReady()) return;
+  for (const [accelerator] of VOLUME_KEY_BINDINGS) {
+    try {
+      globalShortcut.unregister(accelerator);
+    } catch {
+      // Ignore unregister errors during shutdown.
+    }
+  }
+}
+
+function syncVolumeKeyIntercept(): void {
+  if (process.platform !== 'win32' || !app.isReady()) return;
+  const focused = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused());
+  const shouldIntercept = exclusiveAudioPlaying || focused;
+  if (shouldIntercept === volumeKeysIntercepted) return;
+  if (!shouldIntercept) {
+    releaseVolumeKeyIntercept();
+    return;
+  }
+  let anyRegistered = false;
+  for (const [accelerator, action] of VOLUME_KEY_BINDINGS) {
+    try {
+      if (globalShortcut.register(accelerator, () => sendVolumeKeyAction(action))) {
+        anyRegistered = true;
+      }
+    } catch {
+      // Leave unregistered if another app exclusively owns the hotkey.
+    }
+  }
+  volumeKeysIntercepted = anyRegistered;
 }
 
 /** Brings the window back: from the tray, the dock, or launching BitChord again. */
@@ -390,8 +444,7 @@ app.whenReady().then(async () => {
   await serveDesktopSettings();
   // BitChord Connect: phones running BitChord on this network (connect/manager.ts).
   serveConnect(() => mainWindow, fromPage);
-  // Software updates from TeamBitChord/BitChord-PC's releases (updates.ts).
-  serveUpdates(() => mainWindow, fromPage);
+  // Software updates intentionally disabled for this custom local build.
 
   // The app's own folder in the user's Music directory, and its JSON config.
   ipcMain.handle('bitchord-app:get-root', (event) => (fromPage(event) ? ensureAppFolders() : null));
@@ -471,6 +524,8 @@ app.whenReady().then(async () => {
   // Native Bit-Perfect audio engine: WASAPI Exclusive, Windows only.
   if (process.platform === 'win32') {
     onExclusiveState((state) => {
+      exclusiveAudioPlaying = Boolean(state.active && !state.paused && !state.ended);
+      syncVolumeKeyIntercept();
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('bitchord-exclusive:state', state);
       }
@@ -495,6 +550,7 @@ app.whenReady().then(async () => {
         startSec: typeof opts.startSec === 'number' ? opts.startSec : 0,
         paused: typeof opts.paused === 'boolean' ? opts.paused : false,
         dsdDop: typeof opts.dsdDop === 'boolean' ? opts.dsdDop : desktopCfg.bitPerfectDsdDop !== false,
+        volumePercent: typeof opts.volumePercent === 'number' ? opts.volumePercent : undefined,
       });
     });
     ipcMain.handle('bitchord-exclusive:pause', (event) => {
@@ -529,10 +585,15 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  releaseVolumeKeyIntercept();
   disposeExclusiveSync();
   thumbar?.dispose();
   playbackFlush();
   extensionStorage().flush();
   flushDesktopSettings();
   configFlush();
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });

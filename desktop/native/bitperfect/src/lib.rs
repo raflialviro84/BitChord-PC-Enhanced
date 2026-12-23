@@ -129,6 +129,8 @@ pub struct JsStartOptions {
     pub paused: Option<bool>,
     /// True: send DSF/DFF as native DoP (DAC decodes DSD); false: decode to PCM. Default true.
     pub dsd_dop: Option<bool>,
+    /// Initial DAC hardware volume (0..100 %), applied before WASAPI Start() to prevent spikes.
+    pub volume_percent: Option<f64>,
 }
 
 #[napi(object)]
@@ -189,9 +191,18 @@ fn run_start(
     start_sec: f64,
     paused: bool,
     dsd_dop: bool,
+    volume_percent: Option<f64>,
 ) -> (bool, String, ExclusiveStateSnapshot) {
     let mut session = global_session().lock().unwrap();
-    match session.start(path, bytes, device_id, start_sec, paused, dsd_dop) {
+    match session.start(
+        path,
+        bytes,
+        device_id,
+        start_sec,
+        paused,
+        dsd_dop,
+        volume_percent,
+    ) {
         Ok(()) => (true, String::new(), session.state()),
         Err(err) => (false, err, session.state()),
     }
@@ -205,8 +216,17 @@ pub fn start(options: JsStartOptions) -> JsStartResult {
     let start_sec = options.start_sec.unwrap_or(0.0);
     let paused = options.paused.unwrap_or(false);
     let dsd_dop = options.dsd_dop.unwrap_or(true);
+    let volume_percent = options.volume_percent;
 
-    let (ok, error, state) = run_start(path, bytes, device_id, start_sec, paused, dsd_dop);
+    let (ok, error, state) = run_start(
+        path,
+        bytes,
+        device_id,
+        start_sec,
+        paused,
+        dsd_dop,
+        volume_percent,
+    );
     JsStartResult {
         ok,
         error,
@@ -221,6 +241,7 @@ pub struct StartTask {
     start_sec: f64,
     paused: bool,
     dsd_dop: bool,
+    volume_percent: Option<f64>,
 }
 
 impl Task for StartTask {
@@ -238,6 +259,7 @@ impl Task for StartTask {
             self.start_sec,
             self.paused,
             self.dsd_dop,
+            self.volume_percent,
         ))
     }
 
@@ -259,6 +281,7 @@ pub fn start_async(options: JsStartOptions) -> AsyncTask<StartTask> {
         start_sec: options.start_sec.unwrap_or(0.0),
         paused: options.paused.unwrap_or(false),
         dsd_dop: options.dsd_dop.unwrap_or(true),
+        volume_percent: options.volume_percent,
     };
     AsyncTask::new(task)
 }

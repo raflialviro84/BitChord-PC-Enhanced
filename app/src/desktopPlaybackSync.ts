@@ -505,7 +505,7 @@ export function useDesktopPlaybackSync(onNavigate?: (to: string) => void): void 
     });
 
     const unsubAction = playbackApi.onTrayAction((action) => {
-      const { togglePlay, previous, next, toggleShuffle, cycleRepeat, setRepeat, toggleMute, nowPlaying } =
+      const { togglePlay, previous, next, toggleShuffle, cycleRepeat, setRepeat, setVolume, toggleMute, volume, nowPlaying } =
         usePlayer.getState();
       if (action === 'togglePlay') togglePlay();
       else if (action === 'previous') previous();
@@ -515,8 +515,16 @@ export function useDesktopPlaybackSync(onNavigate?: (to: string) => void): void 
       else if (action === 'repeatOff') setRepeat('off');
       else if (action === 'repeatAll') setRepeat('all');
       else if (action === 'repeatOne') setRepeat('one');
-      else if (action === 'toggleMute') toggleMute();
-      else if (action === 'toggleLike') {
+      else if (action === 'toggleMute') {
+        useUi.getState().revealVolume();
+        toggleMute();
+      } else if (action === 'volumeUp') {
+        useUi.getState().revealVolume();
+        setVolume(Math.min(1, Math.round((volume + 0.02) * 100) / 100));
+      } else if (action === 'volumeDown') {
+        useUi.getState().revealVolume();
+        setVolume(Math.max(0, Math.round((volume - 0.02) * 100) / 100));
+      } else if (action === 'toggleLike') {
         const videoId = nowPlaying?.videoId;
         if (!signedIn || !videoId || videoId.startsWith('src:')) return;
         const previousLike = queryClient.getQueryData<LikeStatus>(likeKey(videoId));

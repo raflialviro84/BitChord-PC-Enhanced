@@ -90,6 +90,8 @@ export interface ExclusiveStartOptions {
   paused?: boolean;
   /** Send DSF/DFF as native DoP (default true); false decodes DSD to PCM. */
   dsdDop?: boolean;
+  /** Initial DAC hardware volume (0..100 %), applied before WASAPI Start() to prevent volume spikes. */
+  volumePercent?: number;
 }
 
 export interface ExclusiveStartResult {
@@ -117,6 +119,7 @@ interface NativeWasapiModule {
     startSec?: number;
     paused?: boolean;
     dsdDop?: boolean;
+    volumePercent?: number;
   }): { ok: boolean; error: string; state: ExclusiveState };
   startAsync(options: {
     path?: string;
@@ -125,6 +128,7 @@ interface NativeWasapiModule {
     startSec?: number;
     paused?: boolean;
     dsdDop?: boolean;
+    volumePercent?: number;
   }): Promise<{ ok: boolean; error: string; state: ExclusiveState }>;
   pause(): void;
   resume(): void;
@@ -182,6 +186,7 @@ let pollTimer: NodeJS.Timeout | null = null;
 let stateListener: ((state: ExclusiveState) => void) | null = null;
 let activeStreamProxy: Server | null = null;
 let opSeq = 0;
+let lastVolumePercent: number | null = null;
 
 /** How long a disconnected DAC may be replugged before Bit-Perfect falls back to system audio. */
 const RESUME_GRACE_MS = 10_000;
@@ -554,6 +559,11 @@ async function attemptResume(mod: NativeWasapiModule, ctx: ResumeContext): Promi
       closeStreamProxy();
       return null;
     }
+    const resumeVol =
+      lastVolumePercent ??
+      (typeof o.volumePercent === 'number' && Number.isFinite(o.volumePercent)
+        ? Math.min(100, Math.max(0, o.volumePercent))
+        : undefined);
     const res = await mod.startAsync({
       path: sourcePath,
       bytes: o.bytes,
@@ -561,6 +571,7 @@ async function attemptResume(mod: NativeWasapiModule, ctx: ResumeContext): Promi
       startSec: ctx.atSec,
       paused: ctx.paused,
       dsdDop: o.dsdDop !== false,
+      volumePercent: resumeVol,
     });
     if (res.ok) return res.state;
     mod.stop();
@@ -639,6 +650,12 @@ export async function startExclusivePlayback(options: ExclusiveStartOptions): Pr
     }
   }
 
+  let initialVolumePercent = lastVolumePercent ?? undefined;
+  if (typeof options.volumePercent === 'number' && Number.isFinite(options.volumePercent)) {
+    initialVolumePercent = Math.min(100, Math.max(0, options.volumePercent));
+    lastVolumePercent = initialVolumePercent;
+  }
+
   const res = await mod.startAsync({
     path: sourcePath,
     bytes,
@@ -646,6 +663,7 @@ export async function startExclusivePlayback(options: ExclusiveStartOptions): Pr
     startSec: typeof options.startSec === 'number' && Number.isFinite(options.startSec) ? options.startSec : 0,
     paused: Boolean(options.paused),
     dsdDop: options.dsdDop !== false,
+    volumePercent: initialVolumePercent,
   });
 
   if (mySeq !== opSeq) {
@@ -748,9 +766,10 @@ export function setExclusiveNext(path: string, startSec = 0): void {
 
 /** Sets the DAC endpoint's hardware volume (0..100), leaving the PCM stream untouched. */
 export function setExclusiveVolume(percent: number): void {
+  const v = Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 100;
+  lastVolumePercent = v;
   const mod = loadNativeAddon();
   if (!mod?.setVolume) return;
-  const v = Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 100;
   mod.setVolume(v);
 }
 

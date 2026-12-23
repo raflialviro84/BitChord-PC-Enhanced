@@ -94,6 +94,8 @@ contextBridge.exposeInMainWorld('bitchordDesktop', {
           | 'repeatAll'
           | 'repeatOne'
           | 'toggleMute'
+          | 'volumeUp'
+          | 'volumeDown'
           | 'toggleLike'
           | 'startRadio'
           | 'openArtist'
@@ -112,6 +114,8 @@ contextBridge.exposeInMainWorld('bitchordDesktop', {
           | 'repeatAll'
           | 'repeatOne'
           | 'toggleMute'
+          | 'volumeUp'
+          | 'volumeDown'
           | 'toggleLike'
           | 'startRadio'
           | 'openArtist'
@@ -149,19 +153,6 @@ contextBridge.exposeInMainWorld('bitchordDesktop', {
       const handler = (_event: unknown, value: unknown) => callback(value);
       ipcRenderer.on('bitchord-connect:event', handler);
       return () => ipcRenderer.removeListener('bitchord-connect:event', handler);
-    },
-  },
-  updates: {
-    snapshot: () => ipcRenderer.invoke('bitchord-update:snapshot'),
-    check: () => ipcRenderer.invoke('bitchord-update:check'),
-    download: () => ipcRenderer.invoke('bitchord-update:download'),
-    cancel: () => ipcRenderer.invoke('bitchord-update:cancel'),
-    install: () => ipcRenderer.invoke('bitchord-update:install'),
-    openRelease: () => ipcRenderer.invoke('bitchord-update:open-release'),
-    onChange: (callback: (snapshot: unknown) => void) => {
-      const handler = (_event: unknown, value: unknown) => callback(value);
-      ipcRenderer.on('bitchord-update:event', handler);
-      return () => ipcRenderer.removeListener('bitchord-update:event', handler);
     },
   },
   windowControls: {

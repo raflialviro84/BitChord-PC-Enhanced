@@ -5,9 +5,14 @@ import { fetchManifestAudio } from '@/playback/manifestFile';
 
 let lastFallbackReason: string | null = null;
 let activePlayheadGetter: (() => number | null) | null = null;
+let exclusiveVolumeGetter: (() => number | undefined) | null = null;
 
 export function setActiveExclusivePlayhead(getter: (() => number | null) | null): void {
   activePlayheadGetter = getter;
+}
+
+export function setExclusiveVolumeProvider(getter: (() => number | undefined) | null): void {
+  exclusiveVolumeGetter = getter;
 }
 
 export function getActiveExclusivePlayheadSec(): number | null {
@@ -72,11 +77,13 @@ export async function startExclusiveForLocal(
 ): Promise<ExclusiveStartResult | null> {
   if (!desktop?.exclusiveAudio) return null;
   const dsdDop = await dsdDopRequested();
+  const volumePercent = exclusiveVolumeGetter?.();
   const result = await desktop.exclusiveAudio.start({
     path: filePath,
     startSec,
     paused: !autoplay,
     dsdDop,
+    volumePercent,
   });
   lastFallbackReason = result && !result.ok ? result.fallbackReason || result.error || null : null;
   return result;
@@ -113,11 +120,13 @@ export async function openExclusivePreparedPayload(
 ): Promise<ExclusiveStartResult | null> {
   if (!desktop?.exclusiveAudio || !isStillCurrent()) return null;
   const dsdDop = await dsdDopRequested();
+  const volumePercent = exclusiveVolumeGetter?.();
   const result = await desktop.exclusiveAudio.start({
     ...payload,
     startSec,
     paused: !autoplay,
     dsdDop,
+    volumePercent,
   });
   if (!isStillCurrent()) {
     if (result?.ok) await desktop.exclusiveAudio.stop().catch(() => {});

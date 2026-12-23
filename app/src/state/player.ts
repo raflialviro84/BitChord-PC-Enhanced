@@ -25,7 +25,13 @@ import { summary } from '@/addons/format';
 import type { ResolvedAddonStream } from '@/addons/resolve';
 import { useUpgrades } from '@/addons/upgrade';
 import { desktop, exclusiveDevicesKey, getCachedDesktopSettings, isBitPerfectEligibleDevice, type ExclusiveAudioState } from '@/desktop';
-import { getExclusiveFallbackReason, clearExclusiveNext, queueExclusiveNext, setExclusiveHardwareVolume } from '@/playback/exclusiveTransport';
+import {
+  clearExclusiveNext,
+  getExclusiveFallbackReason,
+  queueExclusiveNext,
+  setExclusiveHardwareVolume,
+  setExclusiveVolumeProvider,
+} from '@/playback/exclusiveTransport';
 import { toast } from '@/state/toast';
 import { equalPowerCrossfade } from '@/playback/equalPowerFade';
 import { hasLocalDownload, resolveLocalDownload } from '@/playback/downloadedStore';
@@ -500,10 +506,10 @@ function applyVolumes() {
   const front = decks?.[active];
   if (front?.engine.isExclusiveActive()) {
     // True bit-perfect pass-through: the PCM stream keeps gain 1.0. Volume rides the DAC's
-    // hardware feature unit when the driver exposes it; otherwise Mute holds the hardware.
+    // hardware feature unit when the driver exposes it, staying strictly consistent across tracks.
     const exclusive = usePlayer.getState().exclusiveState;
     if (exclusive?.volumeSupported) {
-      setExclusiveHardwareVolume((muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain * normGain) * 100);
+      setExclusiveHardwareVolume((muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain) * 100);
       if (exclusiveMuteHold) {
         exclusiveMuteHold = false;
         if (status === 'playing' && front.engine.isPaused()) void front.engine.playControl();
@@ -2438,6 +2444,10 @@ let waitingForDeviceToast = false;
 function bindExclusiveEvents() {
   if (exclusiveBound || !desktop?.exclusiveAudio?.onStateChange) return;
   exclusiveBound = true;
+  setExclusiveVolumeProvider(() => {
+    const { volume, muted } = usePlayer.getState();
+    return (muted ? 0 : Math.min(1, Math.max(0, volume)) * sleepGain) * 100;
+  });
   desktop.exclusiveAudio.onStateChange((st) => {
     usePlayer.setState({ exclusiveState: st });
     const front = decks?.[active] ?? null;
@@ -2454,23 +2464,9 @@ function bindExclusiveEvents() {
       if (st.active) toast('External DAC reconnected — Bit-Perfect resumed');
     }
     if (st.active && (!lastExclusiveSessionActive || (st.currentPath ?? null) !== lastExclusivePath)) {
-      const firstOpen = !lastExclusiveSessionActive;
       lastExclusiveSessionActive = true;
       lastExclusivePath = st.currentPath ?? null;
-      const { volume, muted } = usePlayer.getState();
       if (st.volumeSupported) {
-        const userPct = Math.min(100, Math.max(0, volume * 100));
-        const dacPct =
-          typeof st.volumePercent === 'number' && Number.isFinite(st.volumePercent)
-            ? Math.min(100, Math.max(0, st.volumePercent))
-            : 100;
-        // Never spike the DAC hardware volume upward when opening a session:
-        // if the DAC is already quieter than BitChord's slider, sync down to it;
-        // otherwise push BitChord's (potentially normalized/lower) volume down to the DAC.
-        if (firstOpen && !muted && dacPct < userPct) {
-          usePlayer.setState({ volume: Math.round(dacPct) / 100 });
-          saveSettings(usePlayer.getState());
-        }
         applyVolumes();
       }
     }

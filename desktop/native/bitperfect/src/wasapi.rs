@@ -202,10 +202,13 @@ impl WasapiExclusive {
         let Some(ep) = &self.endpoint_volume else {
             return false;
         };
-        let level = (percent.clamp(0.0, 100.0) / 100.0) as f32;
+        let clamped = percent.clamp(0.0, 100.0);
+        let level = (clamped / 100.0) as f32;
         match unsafe { ep.SetMasterVolumeLevelScalar(level, std::ptr::null()) } {
             Ok(()) => {
-                self.volume_percent = percent.clamp(0.0, 100.0);
+                // Keep the DAC's hardware mute flag aligned with 0% vs audible levels.
+                let _ = unsafe { ep.SetMute(clamped <= 0.001, std::ptr::null()) };
+                self.volume_percent = clamped;
                 true
             }
             Err(_) => {

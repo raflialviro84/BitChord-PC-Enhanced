@@ -154,6 +154,8 @@ export type TrayAction =
   | 'repeatAll'
   | 'repeatOne'
   | 'toggleMute'
+  | 'volumeUp'
+  | 'volumeDown'
   | 'toggleLike'
   | 'startRadio'
   | 'openArtist'
@@ -278,6 +280,7 @@ interface DesktopApi {
       startSec?: number;
       paused?: boolean;
       dsdDop?: boolean;
+      volumePercent?: number;
     }): Promise<ExclusiveStartResult | null>;
     pause(): Promise<void>;
     resume(): Promise<void>;

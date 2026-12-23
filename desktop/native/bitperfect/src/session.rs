@@ -164,8 +164,15 @@ impl ExclusiveSession {
         start_sec: f64,
         start_paused: bool,
         dsd_dop: bool,
+        initial_volume_percent: Option<f64>,
     ) -> Result<(), String> {
         self.stop();
+
+        if let Some(pct) = initial_volume_percent {
+            if pct.is_finite() {
+                *self.shared.volume_desired.lock().unwrap() = Some(pct.clamp(0.0, 100.0));
+            }
+        }
 
         let shared = &self.shared;
         shared.paused.store(start_paused, Ordering::Relaxed);
@@ -410,8 +417,6 @@ impl ExclusiveSession {
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
-        // Never carry a stale volume override across separate tracks/sessions.
-        *self.shared.volume_desired.lock().unwrap() = None;
         let mut meta = self.shared.meta_mu.lock().unwrap();
         meta.active = false;
     }
